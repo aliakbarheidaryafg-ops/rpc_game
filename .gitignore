@@ -1,4 +1,8 @@
 .env
 __pycache__/
 *.pyc
+*.pyo
 bot.db
+*.db
+.venv/
+venv/
