@@ -1,16 +1,19 @@
-import threading
-
 from fastapi import FastAPI
 
 from config import (
     PROJECT_NAME,
     VERSION,
-    TOKEN
+    TOKEN,
+    ADMIN_ID
 )
 
 from database import init_db
 
-from bot import polling
+from bot import (
+    start_polling,
+    stop_polling,
+    get_polling_status
+)
 
 
 app = FastAPI(
@@ -26,11 +29,23 @@ app = FastAPI(
 @app.on_event("startup")
 def startup():
 
-    print("Initializing database...")
+    print("================================")
+    print("Starting None Store Bot...")
+    print("================================")
 
-    init_db()
+    try:
 
-    print("Database ready.")
+        print("Initializing database...")
+
+        init_db()
+
+        print("Database ready.")
+
+    except Exception as error:
+
+        print("DATABASE ERROR:", error)
+
+        raise
 
     if not TOKEN:
 
@@ -38,15 +53,16 @@ def startup():
 
         return
 
-    thread = threading.Thread(
-        target=polling,
-        daemon=True,
-        name="RubikaPolling"
-    )
+    if not ADMIN_ID:
 
-    thread.start()
+        print(
+            "WARNING: ADMIN_ID is not configured. "
+            "Admin access is disabled."
+        )
 
-    print("None Store Bot started.")
+    start_polling()
+
+    print("None Store Bot startup completed.")
 
 
 # =====================================
@@ -56,9 +72,7 @@ def startup():
 @app.on_event("shutdown")
 def shutdown():
 
-    import bot
-
-    bot.running = False
+    stop_polling()
 
     print("Server shutting down.")
 
@@ -73,25 +87,31 @@ def home():
     return {
         "status": "online",
         "project": PROJECT_NAME,
-        "version": VERSION
+        "version": VERSION,
+        "bot": get_polling_status()
     }
 
 
 # =====================================
-# HEALTH CHECK
+# HEALTH
 # =====================================
 
 @app.get("/health")
 def health():
 
+    bot = get_polling_status()
+
     return {
         "status": "healthy",
-        "service": "None Store Bot"
+        "service": "None Store Bot",
+        "polling": bot["running"],
+        "last_poll_success": bot["last_success"],
+        "last_poll_error": bot["last_error"]
     }
 
 
 # =====================================
-# KEEP ALIVE CHECK
+# PING
 # =====================================
 
 @app.get("/ping")
