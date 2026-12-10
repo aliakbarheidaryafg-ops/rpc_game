@@ -10,10 +10,12 @@ API = f"https://botapi.rubika.ir/v3/{TOKEN}"
 
 PROJECT_NAME = "None Store App Registration Bot"
 
-VERSION = "4.0"
+VERSION = "4.1"
+
+API_TIMEOUT = 40
 
 POLLING_TIMEOUT = 35
 
 POLLING_RETRY_DELAY = 5
 
-API_TIMEOUT = 40
+POLLING_IDLE_DELAY = 1.5
