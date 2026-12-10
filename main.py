@@ -23,13 +23,17 @@ DB_NAME = os.getenv("DATABASE_PATH", "bot.db")
 
 running = True
 
+polling_lock = threading.Lock()
+
 
 # =====================================
 # DATABASE
 # =====================================
 
 def db():
-    return sqlite3.connect(DB_NAME, timeout=30)
+    con = sqlite3.connect(DB_NAME, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
 
 
 def init_db():
@@ -58,11 +62,11 @@ def init_db():
         )
     """)
 
-    # افزودن ستون‌های جدید بدون حذف اطلاعات قبلی
-
     existing = {
-        row[1] for row in
-        cur.execute("PRAGMA table_info(requests)").fetchall()
+        row["name"]
+        for row in cur.execute(
+            "PRAGMA table_info(requests)"
+        ).fetchall()
     }
 
     new_columns = {
@@ -82,6 +86,16 @@ def init_db():
             cur.execute(
                 f"ALTER TABLE requests ADD COLUMN {name} {sql_type}"
             )
+
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_requests_user
+        ON requests(user_id)
+    """)
+
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_requests_status
+        ON requests(status)
+    """)
 
     con.commit()
     con.close()
@@ -104,7 +118,6 @@ def api(method, data=None):
     result = response.json()
 
     if result.get("status") != "OK":
-
         raise Exception(str(result))
 
     return result.get("data", {})
@@ -113,13 +126,14 @@ def api(method, data=None):
 def send(chat_id, text, keyboard=None, remove_keyboard=False):
 
     data = {
-        "chat_id": chat_id,
-        "text": text
+        "chat_id": str(chat_id),
+        "text": str(text)
     }
 
     if keyboard:
 
         data["chat_keypad_type"] = "New"
+
         data["chat_keypad"] = {
             "resize_keyboard": True,
             "on_time_keyboard": False,
@@ -133,6 +147,18 @@ def send(chat_id, text, keyboard=None, remove_keyboard=False):
     return api("sendMessage", data)
 
 
+def safe_send(chat_id, text, keyboard=None):
+
+    try:
+        return send(chat_id, text, keyboard)
+
+    except Exception as error:
+
+        print("Send error:", error)
+
+        return None
+
+
 # =====================================
 # KEYBOARD
 # =====================================
@@ -140,7 +166,7 @@ def send(chat_id, text, keyboard=None, remove_keyboard=False):
 def button(text, button_id):
 
     return {
-        "id": button_id,
+        "id": str(button_id),
         "type": "Simple",
         "button_text": text
     }
@@ -176,12 +202,17 @@ def cancel_keyboard():
     ]
 
 
-def cancel_confirm_keyboard():
+def admin_keyboard():
 
     return [
         row(
-            button("✅ بله، لغو کن", "cancel_yes"),
-            button("↩️ ادامه ثبت", "cancel_no")
+            button("📋 درخواست‌های جدید", "admin_pending")
+        ),
+        row(
+            button("📊 آمار درخواست‌ها", "admin_stats")
+        ),
+        row(
+            button("🏠 منوی اصلی", "admin_home")
         )
     ]
 
@@ -197,7 +228,7 @@ def get_state(user_id):
 
     cur.execute(
         "SELECT step, data FROM states WHERE user_id=?",
-        (user_id,)
+        (str(user_id),)
     )
 
     result = cur.fetchone()
@@ -207,15 +238,13 @@ def get_state(user_id):
     if not result:
         return None
 
-    step, raw_data = result
-
     try:
-        data = json.loads(raw_data)
+        data = json.loads(result["data"])
     except Exception:
         data = {}
 
     return {
-        "step": step,
+        "step": result["step"],
         "data": data
     }
 
@@ -230,7 +259,7 @@ def set_state(user_id, step, data):
         (user_id, step, data)
         VALUES (?, ?, ?)
     """, (
-        user_id,
+        str(user_id),
         step,
         json.dumps(data, ensure_ascii=False)
     ))
@@ -246,7 +275,7 @@ def clear_state(user_id):
 
     cur.execute(
         "DELETE FROM states WHERE user_id=?",
-        (user_id,)
+        (str(user_id),)
     )
 
     con.commit()
@@ -266,12 +295,27 @@ def update_state(user_id, state, step=None):
 
 
 # =====================================
+# ADMIN CHECK
+# =====================================
+
+def is_admin(sender_id, chat_id=None):
+
+    if not ADMIN_ID:
+        return False
+
+    return (
+        str(sender_id) == ADMIN_ID
+        or str(chat_id) == ADMIN_ID
+    )
+
+
+# =====================================
 # MAIN MENU
 # =====================================
 
 def main_menu(chat_id):
 
-    send(
+    safe_send(
         chat_id,
         """سلام! 👋
 
@@ -279,6 +323,36 @@ def main_menu(chat_id):
 
 از منوی زیر استفاده کن:""",
         main_keyboard()
+    )
+
+
+# =====================================
+# MY ID
+# =====================================
+
+def show_my_id(sender_id, chat_id):
+
+    # جلوگیری از نمایش شناسه در گروه
+    if str(sender_id) != str(chat_id):
+
+        safe_send(
+            chat_id,
+            "برای مشاهده شناسه، در گفت‌وگوی خصوصی با ربات از این دستور استفاده کن."
+        )
+
+        return
+
+    safe_send(
+        chat_id,
+        f"""🆔 اطلاعات شناسه شما
+
+Sender ID:
+{sender_id}
+
+Chat ID:
+{chat_id}
+
+برای تنظیم مدیر ربات، مقدار Sender ID یا شناسه مناسب چت خصوصی را در ADMIN_ID قرار بده."""
     )
 
 
@@ -297,18 +371,23 @@ def show_help(chat_id, active=False):
 وضعیت درخواست‌های قبلی خودت را ببین.
 
 مراحل ثبت:
+
 ۱. نام اپلیکیشن
 ۲. توضیحات
 ۳. شماره نسخه
 ۴. دسته‌بندی
 ۵. فایل یا لینک APK
-۶. تأیید نهایی
+۶. بررسی و تأیید نهایی
 
-در صورت نیاز می‌توانی ثبت را لغو کنی."""
+در مرحله آخر امکان ویرایش تمام اطلاعات وجود دارد.
+
+در هر مرحله می‌توانی ثبت را لغو کنی."""
 
     if active:
 
-        send(
+        state = get_state_by_chat(chat_id)
+
+        safe_send(
             chat_id,
             text + "\n\nفرایند ثبت فعلی شما حفظ شده است.",
             [
@@ -320,7 +399,38 @@ def show_help(chat_id, active=False):
 
     else:
 
-        send(chat_id, text, main_keyboard())
+        safe_send(chat_id, text, main_keyboard())
+
+
+def get_state_by_chat(chat_id):
+
+    con = db()
+    cur = con.cursor()
+
+    cur.execute("""
+        SELECT user_id, step, data
+        FROM states
+        WHERE json_extract(data, '$.chat_id')=?
+        LIMIT 1
+    """, (str(chat_id),))
+
+    result = cur.fetchone()
+
+    con.close()
+
+    if not result:
+        return None
+
+    try:
+        data = json.loads(result["data"])
+    except Exception:
+        data = {}
+
+    return {
+        "user_id": result["user_id"],
+        "step": result["step"],
+        "data": data
+    }
 
 
 # =====================================
@@ -333,10 +443,9 @@ def start_register(user_id, chat_id):
 
     if old:
 
-        send(
+        safe_send(
             chat_id,
-            "شما در حال ثبت یک اپلیکیشن هستید.\n"
-            "می‌خواهی همان ثبت را ادامه بدهی؟",
+            "شما یک ثبت نیمه‌کاره دارید.",
             [
                 row(
                     button("↩️ ادامه ثبت", "resume_reg")
@@ -350,7 +459,7 @@ def start_register(user_id, chat_id):
         return
 
     data = {
-        "chat_id": chat_id
+        "chat_id": str(chat_id)
     }
 
     set_state(user_id, "name", data)
@@ -393,10 +502,7 @@ def show_current_step(user_id, chat_id):
             "🔗 لینک دانلود مستقیم APK را ارسال کن:",
 
         "apk_file":
-            "📁 فایل APK را همین‌جا ارسال کن.",
-
-        "confirm":
-            "اطلاعات زیر را بررسی کن:"
+            "📁 فایل APK را همین‌جا ارسال کن."
     }
 
     if step == "category":
@@ -426,22 +532,11 @@ def show_current_step(user_id, chat_id):
             *cancel_keyboard()
         ]
 
-    elif step == "confirm":
-
-        keyboard = [
-            row(
-                button("✅ تأیید و ارسال", "confirm_submit")
-            ),
-            row(
-                button("❌ لغو ثبت", "cancel_reg")
-            )
-        ]
-
     else:
 
         keyboard = cancel_keyboard()
 
-    send(
+    safe_send(
         chat_id,
         prompts.get(step, "لطفاً ادامه بده."),
         keyboard
@@ -449,7 +544,7 @@ def show_current_step(user_id, chat_id):
 
 
 # =====================================
-# CONFIRM CANCEL
+# CANCEL
 # =====================================
 
 def ask_cancel(user_id, chat_id):
@@ -460,10 +555,15 @@ def ask_cancel(user_id, chat_id):
         main_menu(chat_id)
         return
 
-    send(
+    safe_send(
         chat_id,
         "⚠️ آیا مطمئنی می‌خواهی ثبت اپلیکیشن را لغو کنی؟",
-        cancel_confirm_keyboard()
+        [
+            row(
+                button("✅ بله، لغو کن", "cancel_yes"),
+                button("↩️ ادامه ثبت", "cancel_no")
+            )
+        ]
     )
 
 
@@ -471,7 +571,7 @@ def cancel_registration(user_id, chat_id):
 
     clear_state(user_id)
 
-    send(
+    safe_send(
         chat_id,
         "❌ ثبت اپلیکیشن لغو شد.",
         main_keyboard()
@@ -493,16 +593,50 @@ CATEGORIES = {
 
 
 # =====================================
-# APK LINK VALIDATION
+# APK VALIDATION
 # =====================================
 
 def valid_url(value):
 
-    value = value.strip().lower()
+    value = value.strip()
 
     return (
         value.startswith("https://")
         or value.startswith("http://")
+    )
+
+
+# =====================================
+# EDIT MENU
+# =====================================
+
+def edit_menu(user_id, chat_id):
+
+    state = get_state(user_id)
+
+    if not state:
+        main_menu(chat_id)
+        return
+
+    safe_send(
+        chat_id,
+        "✏️ کدام قسمت را می‌خواهی ویرایش کنی؟",
+        [
+            row(
+                button("📝 نام", "edit_name"),
+                button("📄 توضیحات", "edit_description")
+            ),
+            row(
+                button("🔢 نسخه", "edit_version"),
+                button("📂 دسته‌بندی", "edit_category")
+            ),
+            row(
+                button("📦 فایل یا لینک APK", "edit_apk")
+            ),
+            row(
+                button("↩️ بازگشت به پیش‌نمایش", "back_preview")
+            )
+        ]
     )
 
 
@@ -549,14 +683,17 @@ def show_preview(user_id, chat_id):
 
 {apk_info}
 
-اگر اطلاعات درست است، تأیید و ارسال را بزن."""
+اگر اطلاعات صحیح است، تأیید و ارسال را بزن."""
 
     update_state(user_id, state, "confirm")
 
-    send(
+    safe_send(
         chat_id,
         text,
         [
+            row(
+                button("✏️ ویرایش اطلاعات", "edit_menu")
+            ),
             row(
                 button("✅ تأیید و ارسال", "confirm_submit")
             ),
@@ -571,69 +708,111 @@ def show_preview(user_id, chat_id):
 # SAVE REQUEST
 # =====================================
 
-def save_request(user_id, chat_id):
-
-    state = get_state(user_id)
-
-    if not state:
-        return None
-
-    data = state["data"]
+def finish_registration(user_id, chat_id):
 
     con = db()
     cur = con.cursor()
 
-    cur.execute("""
-        INSERT INTO requests (
-            user_id,
-            chat_id,
-            app_name,
-            description,
-            version,
-            category,
-            download_link,
-            apk_type,
-            apk_link,
-            apk_file_message_id,
-            apk_file_name,
-            apk_file_size,
-            status,
-            created_at
+    try:
+
+        cur.execute(
+            "SELECT step, data FROM states WHERE user_id=?",
+            (str(user_id),)
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        user_id,
-        chat_id,
-        data.get("name", ""),
-        data.get("description", ""),
-        data.get("version", ""),
-        data.get("category", ""),
-        data.get("apk_link", ""),
-        data.get("apk_type", ""),
-        data.get("apk_link", ""),
-        data.get("apk_file_message_id", ""),
-        data.get("apk_file_name", ""),
-        data.get("apk_file_size", ""),
-        "pending",
-        datetime.now().isoformat()
-    ))
 
-    request_id = cur.lastrowid
+        result = cur.fetchone()
 
-    con.commit()
+        if not result or result["step"] != "confirm":
+
+            con.close()
+            return
+
+        data = json.loads(result["data"])
+
+        cur.execute("""
+            INSERT INTO requests (
+                user_id,
+                chat_id,
+                app_name,
+                description,
+                version,
+                category,
+                download_link,
+                apk_type,
+                apk_link,
+                apk_file_message_id,
+                apk_file_name,
+                apk_file_size,
+                status,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            str(user_id),
+            str(chat_id),
+            data.get("name", ""),
+            data.get("description", ""),
+            data.get("version", ""),
+            data.get("category", ""),
+            data.get("apk_link", ""),
+            data.get("apk_type", ""),
+            data.get("apk_link", ""),
+            data.get("apk_file_message_id", ""),
+            data.get("apk_file_name", ""),
+            data.get("apk_file_size", ""),
+            "pending",
+            datetime.now().isoformat()
+        ))
+
+        request_id = cur.lastrowid
+
+        # حذف وضعیت ثبت در همان تراکنش
+        cur.execute(
+            "DELETE FROM states WHERE user_id=?",
+            (str(user_id),)
+        )
+
+        con.commit()
+
+    except Exception as error:
+
+        con.rollback()
+        con.close()
+
+        print("Registration save error:", error)
+
+        safe_send(chat_id, "❌ خطا در ذخیره درخواست. دوباره تلاش کن.")
+        return
+
     con.close()
 
-    return request_id
+    safe_send(
+        chat_id,
+        f"""✅ درخواست شما ثبت شد.
+
+شماره درخواست: {request_id}
+
+وضعیت: در انتظار بررسی
+
+پس از بررسی مدیریت، نتیجه به شما اطلاع داده خواهد شد.""",
+        main_keyboard()
+    )
+
+    if ADMIN_ID:
+
+        notify_admin(
+            request_id,
+            user_id,
+            chat_id,
+            data
+        )
 
 
 # =====================================
-# NOTIFY ADMIN
+# ADMIN NOTIFICATION
 # =====================================
 
 def notify_admin(request_id, user_id, chat_id, data):
-
-    if not ADMIN_ID:
-        return
 
     text = f"""🔔 درخواست جدید ثبت اپلیکیشن
 
@@ -660,22 +839,16 @@ def notify_admin(request_id, user_id, chat_id, data):
 لینک:
 {data.get('apk_link', 'ندارد')}
 
-تأیید:
-/approve {request_id}
+برای بررسی از پنل مدیریت استفاده کن."""
 
-رد:
-/reject {request_id} دلیل"""
-
-    send(ADMIN_ID, text)
-
-    # فوروارد فایل اصلی برای ادمین
+    safe_send(ADMIN_ID, text)
 
     if data.get("apk_type") == "file":
 
         try:
 
             api("forwardMessage", {
-                "chat_id": chat_id,
+                "chat_id": str(chat_id),
                 "message_id": data.get("apk_file_message_id"),
                 "to_chat_id": ADMIN_ID
             })
@@ -686,57 +859,7 @@ def notify_admin(request_id, user_id, chat_id, data):
 
 
 # =====================================
-# FINISH REGISTRATION
-# =====================================
-
-def finish_registration(user_id, chat_id):
-
-    state = get_state(user_id)
-
-    if not state or state["step"] != "confirm":
-        return
-
-    data = state["data"]
-
-    request_id = save_request(user_id, chat_id)
-
-    if not request_id:
-        send(chat_id, "خطا در ذخیره درخواست.")
-        return
-
-    clear_state(user_id)
-
-    send(
-        chat_id,
-        f"""✅ درخواست شما ثبت شد.
-
-شماره درخواست: {request_id}
-
-وضعیت: در انتظار بررسی
-
-پس از بررسی مدیریت، نتیجه به شما اطلاع داده خواهد شد.""",
-        main_keyboard()
-    )
-
-    if ADMIN_ID:
-
-        try:
-            notify_admin(
-                request_id,
-                user_id,
-                chat_id,
-                data
-            )
-        except Exception as error:
-            print("Admin notification error:", error)
-
-    else:
-
-        print("ADMIN_ID is not configured.")
-
-
-# =====================================
-# HANDLE TEXT INPUT
+# TEXT INPUT
 # =====================================
 
 def handle_text_input(user_id, chat_id, text):
@@ -752,53 +875,83 @@ def handle_text_input(user_id, chat_id, text):
     text = text.strip()
 
     if not text:
-        send(chat_id, "لطفاً یک متن معتبر ارسال کن.")
+        safe_send(chat_id, "لطفاً یک متن معتبر ارسال کن.")
         return True
 
-    if step == "name":
+    fields = {
 
-        if len(text) > 100:
-            send(chat_id, "نام اپلیکیشن نباید بیشتر از ۱۰۰ کاراکتر باشد.")
+        "name": {
+            "next": "description",
+            "key": "name",
+            "max": 100,
+            "error": "نام اپلیکیشن نباید بیشتر از ۱۰۰ کاراکتر باشد."
+        },
+
+        "description": {
+            "next": "version",
+            "key": "description",
+            "max": 2000,
+            "error": "توضیحات بیش از حد طولانی است."
+        },
+
+        "version": {
+            "next": "category",
+            "key": "version",
+            "max": 30,
+            "error": "شماره نسخه معتبر نیست."
+        }
+    }
+
+    if step in fields:
+
+        field = fields[step]
+
+        if len(text) > field["max"]:
+
+            safe_send(chat_id, field["error"])
             return True
 
-        data["name"] = text
+        data[field["key"]] = text
 
-        set_state(user_id, "description", data)
+        set_state(
+            user_id,
+            field["next"],
+            data
+        )
 
         show_current_step(user_id, chat_id)
         return True
 
-    if step == "description":
+    # ویرایش نام و توضیحات و نسخه
 
-        if len(text) > 2000:
-            send(chat_id, "توضیحات بیش از حد طولانی است.")
+    edit_fields = {
+
+        "edit_name": ("name", 100),
+        "edit_description": ("description", 2000),
+        "edit_version": ("version", 30)
+    }
+
+    if step in edit_fields:
+
+        key, max_length = edit_fields[step]
+
+        if len(text) > max_length:
+
+            safe_send(chat_id, "متن بیش از حد طولانی است.")
             return True
 
-        data["description"] = text
+        data[key] = text
 
-        set_state(user_id, "version", data)
+        set_state(user_id, "confirm", data)
 
-        show_current_step(user_id, chat_id)
+        show_preview(user_id, chat_id)
         return True
 
-    if step == "version":
-
-        if len(text) > 30:
-            send(chat_id, "شماره نسخه معتبر نیست.")
-            return True
-
-        data["version"] = text
-
-        set_state(user_id, "category", data)
-
-        show_current_step(user_id, chat_id)
-        return True
-
-    if step == "apk_link":
+    if step == "apk_link" or step == "edit_apk_link":
 
         if not valid_url(text):
 
-            send(
+            safe_send(
                 chat_id,
                 "❌ لینک معتبر نیست.\n"
                 "لطفاً لینکی با http:// یا https:// ارسال کن."
@@ -809,26 +962,51 @@ def handle_text_input(user_id, chat_id, text):
         data["apk_type"] = "link"
         data["apk_link"] = text
 
+        data.pop("apk_file_message_id", None)
+        data.pop("apk_file_name", None)
+        data.pop("apk_file_size", None)
+
         set_state(user_id, "confirm", data)
 
         show_preview(user_id, chat_id)
-
         return True
 
-    if step == "apk_file":
+    if step == "apk_file" or step == "edit_apk_file":
 
-        send(
+        safe_send(
             chat_id,
-            "در این مرحله باید خود فایل APK را ارسال کنی، نه متن یا لینک."
+            "در این مرحله باید خود فایل APK را ارسال کنی."
         )
 
         return True
 
     if step == "confirm":
 
-        send(
+        safe_send(
             chat_id,
-            "لطفاً از دکمه تأیید یا لغو استفاده کن."
+            "لطفاً از دکمه‌های ویرایش، تأیید یا لغو استفاده کن."
+        )
+
+        return True
+
+    if step == "category":
+
+        safe_send(
+            chat_id,
+            "لطفاً دسته‌بندی را با استفاده از دکمه‌ها انتخاب کن.",
+            [
+                row(
+                    button("🎮 بازی", "cat_game"),
+                    button("🛠 ابزار", "cat_tools")
+                ),
+                row(
+                    button("💬 اجتماعی", "cat_social"),
+                    button("📚 آموزشی", "cat_education")
+                ),
+                row(
+                    button("📦 سایر", "cat_other")
+                )
+            ]
         )
 
         return True
@@ -837,7 +1015,7 @@ def handle_text_input(user_id, chat_id, text):
 
 
 # =====================================
-# HANDLE FILE
+# FILE HANDLER
 # =====================================
 
 def handle_file(user_id, chat_id, message):
@@ -845,15 +1023,24 @@ def handle_file(user_id, chat_id, message):
     state = get_state(user_id)
 
     if not state:
-        return False
 
-    if state["step"] != "apk_file":
-        return False
+        safe_send(chat_id, "برای ارسال APK ابتدا ثبت اپلیکیشن را شروع کن.")
+        return True
+
+    if state["step"] not in ["apk_file", "edit_apk_file"]:
+
+        safe_send(
+            chat_id,
+            "در مرحله فعلی نیازی به ارسال فایل نیست."
+        )
+
+        return True
 
     file_data = message.get("file")
 
     if not isinstance(file_data, dict):
-        send(chat_id, "فایل معتبر دریافت نشد.")
+
+        safe_send(chat_id, "فایل معتبر دریافت نشد.")
         return True
 
     file_name = file_data.get("file_name", "")
@@ -861,17 +1048,17 @@ def handle_file(user_id, chat_id, message):
 
     if not file_name.lower().endswith(".apk"):
 
-        send(
+        safe_send(
             chat_id,
             "❌ فایل ارسال‌شده APK نیست.\n"
-            "لطفاً یک فایل با پسوند apk ارسال کن."
+            "لطفاً فایل با پسوند apk ارسال کن."
         )
 
         return True
 
     if not file_id:
 
-        send(chat_id, "شناسه فایل دریافت نشد. دوباره ارسال کن.")
+        safe_send(chat_id, "شناسه فایل دریافت نشد. دوباره ارسال کن.")
         return True
 
     data = state["data"]
@@ -881,6 +1068,8 @@ def handle_file(user_id, chat_id, message):
     data["apk_file_name"] = file_name
     data["apk_file_size"] = file_data.get("size", "")
 
+    data.pop("apk_link", None)
+
     set_state(user_id, "confirm", data)
 
     show_preview(user_id, chat_id)
@@ -889,7 +1078,7 @@ def handle_file(user_id, chat_id, message):
 
 
 # =====================================
-# REQUEST STATUS
+# USER REQUEST STATUS
 # =====================================
 
 def show_status(user_id, chat_id):
@@ -902,7 +1091,8 @@ def show_status(user_id, chat_id):
         FROM requests
         WHERE user_id=?
         ORDER BY id DESC
-    """, (user_id,))
+        LIMIT 20
+    """, (str(user_id),))
 
     rows = cur.fetchall()
 
@@ -910,7 +1100,7 @@ def show_status(user_id, chat_id):
 
     if not rows:
 
-        send(
+        safe_send(
             chat_id,
             "هنوز هیچ درخواستی ثبت نکرده‌ای.",
             main_keyboard()
@@ -920,48 +1110,220 @@ def show_status(user_id, chat_id):
 
     result = "📦 درخواست‌های شما:\n\n"
 
-    for request_id, name, status in rows:
+    for item in rows:
 
-        if status == "pending":
+        if item["status"] == "pending":
             status_text = "⏳ در انتظار بررسی"
 
-        elif status == "approved":
+        elif item["status"] == "approved":
             status_text = "✅ تأیید شده"
 
         else:
             status_text = "❌ رد شده"
 
         result += (
-            f"شماره: {request_id}\n"
-            f"نام: {name}\n"
+            f"شماره: {item['id']}\n"
+            f"نام: {item['app_name']}\n"
             f"وضعیت: {status_text}\n\n"
         )
 
-    send(chat_id, result, main_keyboard())
+    safe_send(chat_id, result, main_keyboard())
 
 
 # =====================================
-# ADMIN COMMANDS
+# ADMIN PANEL
 # =====================================
 
-def admin_command(sender_id, chat_id, text):
+def admin_panel(chat_id):
 
-    if not ADMIN_ID:
-        return False
+    safe_send(
+        chat_id,
+        """🛡 پنل مدیریت None Store
 
-    if str(sender_id) != ADMIN_ID and str(chat_id) != ADMIN_ID:
-        return False
+به پنل مدیریت خوش آمدی.
 
-    parts = text.split(maxsplit=2)
+از گزینه‌های زیر استفاده کن:""",
+        admin_keyboard()
+    )
 
-    if len(parts) < 2:
-        return False
 
-    command = parts[0]
-    request_id = parts[1]
+# =====================================
+# ADMIN STATISTICS
+# =====================================
 
-    if not request_id.isdigit():
-        return False
+def admin_stats(chat_id):
+
+    con = db()
+    cur = con.cursor()
+
+    cur.execute("SELECT COUNT(*) FROM requests")
+    total = cur.fetchone()[0]
+
+    cur.execute(
+        "SELECT COUNT(*) FROM requests WHERE status='pending'"
+    )
+    pending = cur.fetchone()[0]
+
+    cur.execute(
+        "SELECT COUNT(*) FROM requests WHERE status='approved'"
+    )
+    approved = cur.fetchone()[0]
+
+    cur.execute(
+        "SELECT COUNT(*) FROM requests WHERE status='rejected'"
+    )
+    rejected = cur.fetchone()[0]
+
+    con.close()
+
+    safe_send(
+        chat_id,
+        f"""📊 آمار None Store
+
+📦 مجموع درخواست‌ها: {total}
+
+⏳ در انتظار بررسی: {pending}
+
+✅ تأیید شده: {approved}
+
+❌ رد شده: {rejected}""",
+        admin_keyboard()
+    )
+
+
+# =====================================
+# ADMIN PENDING REQUESTS
+# =====================================
+
+def admin_pending(chat_id):
+
+    con = db()
+    cur = con.cursor()
+
+    cur.execute("""
+        SELECT id, app_name, user_id
+        FROM requests
+        WHERE status='pending'
+        ORDER BY id DESC
+        LIMIT 10
+    """)
+
+    rows = cur.fetchall()
+
+    con.close()
+
+    if not rows:
+
+        safe_send(
+            chat_id,
+            "در حال حاضر درخواست جدیدی وجود ندارد.",
+            admin_keyboard()
+        )
+
+        return
+
+    keyboard = []
+
+    for item in rows:
+
+        keyboard.append(
+            row(
+                button(
+                    f"📱 {item['app_name']} | #{item['id']}",
+                    f"admin_view_{item['id']}"
+                )
+            )
+        )
+
+    keyboard.append(
+        row(
+            button("↩️ بازگشت", "admin_home")
+        )
+    )
+
+    safe_send(
+        chat_id,
+        "📋 درخواست‌های در انتظار بررسی:",
+        keyboard
+    )
+
+
+# =====================================
+# ADMIN REQUEST DETAIL
+# =====================================
+
+def admin_request_detail(chat_id, request_id):
+
+    con = db()
+    cur = con.cursor()
+
+    cur.execute(
+        "SELECT * FROM requests WHERE id=?",
+        (request_id,)
+    )
+
+    item = cur.fetchone()
+
+    con.close()
+
+    if not item:
+
+        safe_send(chat_id, "درخواست پیدا نشد.")
+        return
+
+    text = f"""📋 جزئیات درخواست
+
+شماره: {item['id']}
+
+نام:
+{item['app_name']}
+
+توضیحات:
+{item['description']}
+
+نسخه:
+{item['version']}
+
+دسته‌بندی:
+{item['category']}
+
+شناسه کاربر:
+{item['user_id']}
+
+نوع APK:
+{item['apk_type']}
+
+لینک:
+{item['apk_link'] or 'ندارد'}
+
+وضعیت:
+{item['status']}"""
+
+    if item["status"] != "pending":
+
+        safe_send(chat_id, text, admin_keyboard())
+        return
+
+    safe_send(
+        chat_id,
+        text,
+        [
+            row(
+                button("✅ تأیید", f"admin_approve_{request_id}"),
+                button("❌ رد", f"admin_reject_{request_id}")
+            ),
+            row(
+                button("↩️ بازگشت", "admin_pending")
+            )
+        ]
+    )
+
+
+# =====================================
+# ADMIN APPROVE
+# =====================================
+
+def admin_approve(chat_id, request_id):
 
     con = db()
     cur = con.cursor()
@@ -972,74 +1334,248 @@ def admin_command(sender_id, chat_id, text):
         WHERE id=?
     """, (request_id,))
 
-    request = cur.fetchone()
+    item = cur.fetchone()
 
-    if not request:
+    if not item:
 
         con.close()
-        send(chat_id, "درخواست پیدا نشد.")
+        safe_send(chat_id, "درخواست پیدا نشد.")
+        return
+
+    if item["status"] != "pending":
+
+        con.close()
+        safe_send(chat_id, "این درخواست قبلاً بررسی شده است.")
+        return
+
+    cur.execute("""
+        UPDATE requests
+        SET status='approved'
+        WHERE id=? AND status='pending'
+    """, (request_id,))
+
+    changed = cur.rowcount
+
+    con.commit()
+    con.close()
+
+    if not changed:
+        safe_send(chat_id, "این درخواست قبلاً بررسی شده است.")
+        return
+
+    safe_send(
+        item["chat_id"] or item["user_id"],
+        f"🎉 اپلیکیشن «{item['app_name']}» تأیید شد."
+    )
+
+    safe_send(
+        chat_id,
+        f"✅ درخواست شماره {request_id} تأیید شد.",
+        admin_keyboard()
+    )
+
+
+# =====================================
+# ADMIN REJECT
+# =====================================
+
+def admin_reject_start(user_id, chat_id, request_id):
+
+    set_state(
+        user_id,
+        "admin_reject_reason",
+        {
+            "chat_id": str(chat_id),
+            "request_id": int(request_id)
+        }
+    )
+
+    safe_send(
+        chat_id,
+        f"""❌ رد درخواست شماره {request_id}
+
+حالا دلیل رد درخواست را به صورت پیام متنی ارسال کن.
+
+برای لغو عملیات، /cancel را بفرست."""
+    )
+
+
+def admin_reject_finish(user_id, chat_id, reason):
+
+    state = get_state(user_id)
+
+    if not state:
+        return
+
+    request_id = state["data"].get("request_id")
+
+    con = db()
+    cur = con.cursor()
+
+    cur.execute("""
+        SELECT user_id, chat_id, app_name, status
+        FROM requests
+        WHERE id=?
+    """, (request_id,))
+
+    item = cur.fetchone()
+
+    if not item:
+
+        con.close()
+        clear_state(user_id)
+        safe_send(chat_id, "درخواست پیدا نشد.")
+        return
+
+    if item["status"] != "pending":
+
+        con.close()
+        clear_state(user_id)
+        safe_send(chat_id, "این درخواست قبلاً بررسی شده است.")
+        return
+
+    cur.execute("""
+        UPDATE requests
+        SET status='rejected'
+        WHERE id=? AND status='pending'
+    """, (request_id,))
+
+    changed = cur.rowcount
+
+    con.commit()
+    con.close()
+
+    clear_state(user_id)
+
+    if not changed:
+
+        safe_send(chat_id, "این درخواست قبلاً بررسی شده است.")
+        return
+
+    safe_send(
+        item["chat_id"] or item["user_id"],
+        f"""❌ اپلیکیشن «{item['app_name']}» رد شد.
+
+دلیل:
+{reason}"""
+    )
+
+    safe_send(
+        chat_id,
+        f"❌ درخواست شماره {request_id} رد شد.",
+        admin_keyboard()
+    )
+
+
+# =====================================
+# ADMIN COMMANDS
+# =====================================
+
+def admin_command(sender_id, chat_id, text):
+
+    if not is_admin(sender_id, chat_id):
+        return False
+
+    parts = text.split(maxsplit=2)
+
+    command = parts[0]
+
+    if command == "/admin":
+
+        admin_panel(chat_id)
         return True
 
-    user_id, user_chat_id, app_name, status = request
+    if command == "/requests":
 
-    if status != "pending":
+        admin_pending(chat_id)
+        return True
 
-        con.close()
-        send(chat_id, "این درخواست قبلاً بررسی شده است.")
+    if command == "/stats":
+
+        admin_stats(chat_id)
         return True
 
     if command == "/approve":
 
-        cur.execute("""
-            UPDATE requests
-            SET status='approved'
-            WHERE id=?
-        """, (request_id,))
+        if len(parts) < 2 or not parts[1].isdigit():
 
-        con.commit()
-        con.close()
+            safe_send(chat_id, "فرمت صحیح:\n/approve ID")
+            return True
 
-        send(
-            user_chat_id or user_id,
-            f"🎉 اپلیکیشن «{app_name}» تأیید شد."
-        )
-
-        send(chat_id, "✅ درخواست تأیید شد.")
-
+        admin_approve(chat_id, int(parts[1]))
         return True
 
     if command == "/reject":
 
-        reason = (
-            parts[2]
-            if len(parts) > 2
-            else "دلیل مشخص نشده است."
-        )
+        if len(parts) < 2 or not parts[1].isdigit():
 
-        cur.execute("""
-            UPDATE requests
-            SET status='rejected'
-            WHERE id=?
-        """, (request_id,))
+            safe_send(chat_id, "فرمت صحیح:\n/reject ID دلیل")
+            return True
 
-        con.commit()
-        con.close()
+        if len(parts) < 3:
 
-        send(
-            user_chat_id or user_id,
-            f"""❌ اپلیکیشن «{app_name}» رد شد.
+            admin_reject_start(
+                sender_id,
+                chat_id,
+                int(parts[1])
+            )
 
-دلیل:
-{reason}"""
-        )
+        else:
 
-        send(chat_id, "درخواست رد شد.")
+            admin_reject_finish_direct(
+                chat_id,
+                int(parts[1]),
+                parts[2]
+            )
 
         return True
 
+    return False
+
+
+def admin_reject_finish_direct(chat_id, request_id, reason):
+
+    con = db()
+    cur = con.cursor()
+
+    cur.execute("""
+        SELECT user_id, chat_id, app_name, status
+        FROM requests
+        WHERE id=?
+    """, (request_id,))
+
+    item = cur.fetchone()
+
+    if not item:
+
+        con.close()
+        safe_send(chat_id, "درخواست پیدا نشد.")
+        return
+
+    if item["status"] != "pending":
+
+        con.close()
+        safe_send(chat_id, "این درخواست قبلاً بررسی شده است.")
+        return
+
+    cur.execute("""
+        UPDATE requests
+        SET status='rejected'
+        WHERE id=? AND status='pending'
+    """, (request_id,))
+
+    con.commit()
     con.close()
 
-    return False
+    safe_send(
+        item["chat_id"] or item["user_id"],
+        f"""❌ اپلیکیشن «{item['app_name']}» رد شد.
+
+دلیل:
+{reason}"""
+    )
+
+    safe_send(chat_id, "درخواست رد شد.", admin_keyboard())
 
 
 # =====================================
@@ -1050,16 +1586,11 @@ def handle_button(user_id, chat_id, button_id):
 
     state = get_state(user_id)
 
-    # منوی اصلی و راهنما
+    # عمومی
 
     if button_id == "help":
 
         show_help(chat_id, bool(state))
-        return True
-
-    if button_id == "help_back":
-
-        show_current_step(user_id, chat_id)
         return True
 
     if button_id == "register":
@@ -1094,23 +1625,216 @@ def handle_button(user_id, chat_id, button_id):
         show_current_step(user_id, chat_id)
         return True
 
+    # مدیریت
+
+    if button_id.startswith("admin_"):
+
+        if not is_admin(user_id, chat_id):
+            return True
+
+        if button_id == "admin_home":
+
+            admin_panel(chat_id)
+            return True
+
+        if button_id == "admin_pending":
+
+            admin_pending(chat_id)
+            return True
+
+        if button_id == "admin_stats":
+
+            admin_stats(chat_id)
+            return True
+
+        parts = button_id.split("_")
+
+        if len(parts) == 3 and parts[2].isdigit():
+
+            action = parts[1]
+            request_id = int(parts[2])
+
+            if action == "view":
+
+                admin_request_detail(chat_id, request_id)
+
+            elif action == "approve":
+
+                admin_approve(chat_id, request_id)
+
+            elif action == "reject":
+
+                admin_reject_start(
+                    user_id,
+                    chat_id,
+                    request_id
+                )
+
+            return True
+
+        return True
+
     if not state:
         return False
+
+    # ویرایش
+
+    if button_id == "edit_menu":
+
+        if state["step"] != "confirm":
+            return True
+
+        edit_menu(user_id, chat_id)
+        return True
+
+    if button_id == "back_preview":
+
+        show_preview(user_id, chat_id)
+        return True
+
+    edit_buttons = {
+
+        "edit_name": "edit_name",
+        "edit_description": "edit_description",
+        "edit_version": "edit_version"
+    }
+
+    if button_id in edit_buttons:
+
+        set_state(
+            user_id,
+            edit_buttons[button_id],
+            state["data"]
+        )
+
+        prompts = {
+
+            "edit_name": "📝 نام جدید اپلیکیشن را وارد کن:",
+
+            "edit_description": "📄 توضیحات جدید را وارد کن:",
+
+            "edit_version": "🔢 نسخه جدید را وارد کن:"
+        }
+
+        safe_send(
+            chat_id,
+            prompts[button_id],
+            [
+                row(
+                    button("↩️ بازگشت به ویرایش", "edit_menu")
+                )
+            ]
+        )
+
+        return True
+
+    if button_id == "edit_category":
+
+        set_state(user_id, "edit_category", state["data"])
+
+        safe_send(
+            chat_id,
+            "📂 دسته‌بندی جدید را انتخاب کن:",
+            [
+                row(
+                    button("🎮 بازی", "cat_game"),
+                    button("🛠 ابزار", "cat_tools")
+                ),
+                row(
+                    button("💬 اجتماعی", "cat_social"),
+                    button("📚 آموزشی", "cat_education")
+                ),
+                row(
+                    button("📦 سایر", "cat_other")
+                ),
+                row(
+                    button("↩️ بازگشت", "back_preview")
+                )
+            ]
+        )
+
+        return True
+
+    if button_id == "edit_apk":
+
+        set_state(user_id, "edit_apk", state["data"])
+
+        safe_send(
+            chat_id,
+            "📦 روش جدید APK را انتخاب کن:",
+            [
+                row(
+                    button("📁 ارسال فایل APK", "edit_apk_file")
+                ),
+                row(
+                    button("🔗 ارسال لینک", "edit_apk_link")
+                ),
+                row(
+                    button("↩️ بازگشت", "back_preview")
+                )
+            ]
+        )
+
+        return True
+
+    if button_id == "edit_apk_file":
+
+        if state["step"] != "edit_apk":
+            return True
+
+        set_state(user_id, "edit_apk_file", state["data"])
+
+        safe_send(
+            chat_id,
+            "📁 فایل APK جدید را ارسال کن.",
+            [
+                row(
+                    button("↩️ بازگشت", "edit_apk")
+                )
+            ]
+        )
+
+        return True
+
+    if button_id == "edit_apk_link":
+
+        if state["step"] != "edit_apk":
+            return True
+
+        set_state(user_id, "edit_apk_link", state["data"])
+
+        safe_send(
+            chat_id,
+            "🔗 لینک APK جدید را ارسال کن.",
+            [
+                row(
+                    button("↩️ بازگشت", "edit_apk")
+                )
+            ]
+        )
+
+        return True
 
     # دسته‌بندی
 
     if button_id in CATEGORIES:
 
-        if state["step"] != "category":
+        if state["step"] not in ["category", "edit_category"]:
             return True
 
         data = state["data"]
 
         data["category"] = CATEGORIES[button_id]
 
-        set_state(user_id, "apk_method", data)
+        if state["step"] == "edit_category":
 
-        show_current_step(user_id, chat_id)
+            set_state(user_id, "confirm", data)
+            show_preview(user_id, chat_id)
+
+        else:
+
+            set_state(user_id, "apk_method", data)
+            show_current_step(user_id, chat_id)
 
         return True
 
@@ -1124,7 +1848,6 @@ def handle_button(user_id, chat_id, button_id):
         set_state(user_id, "apk_file", state["data"])
 
         show_current_step(user_id, chat_id)
-
         return True
 
     if button_id == "apk_link":
@@ -1135,10 +1858,9 @@ def handle_button(user_id, chat_id, button_id):
         set_state(user_id, "apk_link", state["data"])
 
         show_current_step(user_id, chat_id)
-
         return True
 
-    # تأیید نهایی
+    # تأیید
 
     if button_id == "confirm_submit":
 
@@ -1146,7 +1868,6 @@ def handle_button(user_id, chat_id, button_id):
             return True
 
         finish_registration(user_id, chat_id)
-
         return True
 
     return False
@@ -1181,21 +1902,14 @@ def handle_message(update):
     if not isinstance(text, str):
         text = ""
 
-    # دکمه‌ها از aux_data خوانده می‌شوند
+    text = text.strip()
 
-    aux_data = message.get("aux_data") or {}
+    # شناسه
 
-    button_id = ""
+    if text == "/myid":
 
-    if isinstance(aux_data, dict):
-        button_id = str(aux_data.get("button_id", ""))
-
-    # اولویت اول: رویداد دکمه
-
-    if button_id:
-
-        if handle_button(user_id, chat_id, button_id):
-            return
+        show_my_id(user_id, chat_id)
+        return
 
     # دستورات مدیریتی
 
@@ -1204,7 +1918,20 @@ def handle_message(update):
         if admin_command(user_id, chat_id, text):
             return
 
-    # دستورات عمومی قبل از مراحل ثبت
+    # لغو عملیات رد درخواست
+
+    if text == "/cancel":
+
+        state = get_state(user_id)
+
+        if state and state["step"] == "admin_reject_reason":
+
+            clear_state(user_id)
+
+            admin_panel(chat_id)
+            return
+
+    # دستورات عمومی
 
     if text in ["/start", "شروع", "منوی اصلی"]:
 
@@ -1212,15 +1939,12 @@ def handle_message(update):
 
         if state:
 
-            send(
+            safe_send(
                 chat_id,
-                "یک ثبت نیمه‌کاره داری.\n"
-                "می‌خواهی ادامه بدهی یا آن را لغو کنی؟",
+                "یک ثبت نیمه‌کاره داری.\nمی‌خواهی ادامه بدهی؟",
                 [
                     row(
-                        button("↩️ ادامه ثبت", "resume_reg")
-                    ),
-                    row(
+                        button("↩️ ادامه ثبت", "resume_reg"),
                         button("❌ لغو ثبت", "cancel_reg")
                     )
                 ]
@@ -1242,28 +1966,44 @@ def handle_message(update):
         ask_cancel(user_id, chat_id)
         return
 
-    # اگر پیام فایل باشد، فقط فایل پردازش شود
+    # فایل
 
     if message.get("file"):
 
         handle_file(user_id, chat_id, message)
         return
 
-    # متن دکمه‌ها برای سازگاری با حالت‌هایی
-    # که button_id ارسال نمی‌شود
+    # وضعیت
+
+    state = get_state(user_id)
+
+    if state and state["step"] == "admin_reject_reason":
+
+        if not is_admin(user_id, chat_id):
+            return
+
+        admin_reject_finish(user_id, chat_id, text)
+        return
+
+    # دکمه‌های متنی جایگزین
 
     text_buttons = {
+
         "🟢 ثبت اپلیکیشن": "register",
         "📦 پیگیری درخواست": "status",
         "ℹ️ راهنما": "help",
+
         "🎮 بازی": "cat_game",
         "🛠 ابزار": "cat_tools",
         "💬 اجتماعی": "cat_social",
         "📚 آموزشی": "cat_education",
         "📦 سایر": "cat_other",
+
         "📁 ارسال فایل APK": "apk_file",
         "🔗 ارسال لینک": "apk_link",
+
         "✅ تأیید و ارسال": "confirm_submit",
+
         "↩️ ادامه ثبت": "resume_reg",
         "❌ لغو ثبت": "cancel_reg",
         "✅ بله، لغو کن": "cancel_yes"
@@ -1279,12 +2019,12 @@ def handle_message(update):
 
         return
 
-    # در نهایت متن مربوط به مرحله فعلی
-
     if handle_text_input(user_id, chat_id, text):
         return
 
-    main_menu(chat_id)
+    if not state:
+
+        main_menu(chat_id)
 
 
 # =====================================
@@ -1353,7 +2093,7 @@ def startup():
 
     thread.start()
 
-    print("Rubika App Bot started.")
+    print("None Store Bot V3 started.")
 
 
 @app.get("/")
@@ -1362,7 +2102,7 @@ def home():
     return {
         "status": "online",
         "project": "None Store App Registration Bot",
-        "version": "2.0"
+        "version": "3.0"
     }
 
 
