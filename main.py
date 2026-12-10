@@ -16,22 +16,21 @@ ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
 API_URL = f"https://botapi.rubika.ir/v3/{TOKEN}"
 
-# Request timeout in seconds
 API_TIMEOUT = 40
+POLLING_DELAY = 3
+SEND_INTERVAL = 2
 
-# Polling retry delay
-POLLING_DELAY = 5
-
-# Shared bot status
 bot_running = False
 last_error = None
 last_success = None
 
-# Stop polling when server shuts down
 stop_event = threading.Event()
 
-# HTTP session
 session = requests.Session()
+
+# کنترل فاصله ارسال پیام‌ها
+send_lock = threading.Lock()
+last_send_time = 0
 
 
 # ==========================================
@@ -39,9 +38,6 @@ session = requests.Session()
 # ==========================================
 
 def api(method, data=None):
-    """
-    Send a request to Rubika Bot API.
-    """
 
     if not TOKEN:
         raise Exception("BOT_TOKEN is missing")
@@ -72,17 +68,62 @@ def api(method, data=None):
 # ==========================================
 
 def send_message(chat_id, text):
-    """
-    Send a text message to a chat.
-    """
 
-    return api(
-        "sendMessage",
-        {
-            "chat_id": str(chat_id),
-            "text": str(text)
-        }
-    )
+    global last_send_time
+    global last_error
+
+    with send_lock:
+
+        # فاصله بین ارسال پیام‌ها
+        elapsed = time.time() - last_send_time
+
+        if elapsed < SEND_INTERVAL:
+            time.sleep(SEND_INTERVAL - elapsed)
+
+        # تلاش مجدد در صورت محدودیت روبیکا
+        delays = [5, 10, 20, 30]
+
+        for attempt in range(len(delays) + 1):
+
+            try:
+
+                result = api(
+                    "sendMessage",
+                    {
+                        "chat_id": str(chat_id),
+                        "text": str(text)
+                    }
+                )
+
+                last_send_time = time.time()
+                last_error = None
+
+                return result
+
+            except Exception as error:
+
+                error_text = str(error)
+
+                if "TOO_REQUESTS" in error_text:
+
+                    if attempt >= len(delays):
+                        last_error = error_text
+                        raise
+
+                    wait_time = delays[attempt]
+
+                    print(
+                        f"Rate limit detected. Waiting {wait_time}s"
+                    )
+
+                    time.sleep(wait_time)
+
+                    continue
+
+                last_error = error_text
+                raise
+
+        return None
 
 
 # ==========================================
@@ -90,12 +131,9 @@ def send_message(chat_id, text):
 # ==========================================
 
 def get_updates(offset_id=None):
-    """
-    Receive new updates from Rubika.
-    """
 
     data = {
-        "limit": 20
+        "limit": 10
     }
 
     if offset_id is not None:
@@ -109,9 +147,6 @@ def get_updates(offset_id=None):
 # ==========================================
 
 def is_admin(user_id):
-    """
-    Check administrator identity.
-    """
 
     if not ADMIN_ID or not user_id:
         return False
@@ -124,9 +159,6 @@ def is_admin(user_id):
 # ==========================================
 
 def handle_admin(sender_id, chat_id, text):
-    """
-    Handle administrator commands.
-    """
 
     if text != "/admin":
         return False
@@ -153,11 +185,7 @@ def handle_admin(sender_id, chat_id, text):
 # ==========================================
 
 def handle_message(update):
-    """
-    Process incoming messages.
-    """
 
-    # Read message data
     message = (
         update.get("new_message")
         or update.get("message")
@@ -167,7 +195,6 @@ def handle_message(update):
     if not isinstance(message, dict):
         return
 
-    # Extract chat and sender information
     chat_id = (
         update.get("chat_id")
         or message.get("chat_id")
@@ -175,7 +202,6 @@ def handle_message(update):
 
     sender_id = message.get("sender_id")
 
-    # Extract message text
     text = message.get("text", "")
 
     if not chat_id:
@@ -191,7 +217,7 @@ def handle_message(update):
 
     print("Message received:", text)
 
-    # Get user ID
+    # شناسه کاربر
     if text == "/myid":
 
         send_message(
@@ -201,11 +227,11 @@ def handle_message(update):
 
         return
 
-    # Handle administrator commands
+    # دستورات مدیریت
     if handle_admin(sender_id, chat_id, text):
         return
 
-    # Start command
+    # شروع ربات
     if text == "/start":
 
         send_message(
@@ -215,7 +241,7 @@ def handle_message(update):
             "برای تست اتصال دستور /test را ارسال کن."
         )
 
-    # Test command
+    # تست اتصال
     elif text == "/test":
 
         send_message(
@@ -223,7 +249,7 @@ def handle_message(update):
             "اتصال ربات موفق بود! ✅"
         )
 
-    # Unknown commands and messages
+    # پیام‌های ناشناخته
     else:
 
         send_message(
@@ -237,9 +263,6 @@ def handle_message(update):
 # ==========================================
 
 def polling():
-    """
-    Continuously receive updates from Rubika.
-    """
 
     global bot_running
     global last_error
@@ -257,7 +280,6 @@ def polling():
 
             try:
 
-                # Receive updates
                 result = get_updates(offset_id)
 
                 if not isinstance(result, dict):
@@ -268,8 +290,11 @@ def polling():
                 if not isinstance(updates, list):
                     raise Exception("Invalid updates list")
 
-                # Process received updates
+                # پردازش ترتیبی پیام‌ها
                 for update in updates:
+
+                    if stop_event.is_set():
+                        break
 
                     try:
 
@@ -277,24 +302,24 @@ def polling():
 
                     except Exception as error:
 
+                        last_error = str(error)
+
                         print(
                             "Message Error:",
                             error
                         )
 
-                # Update polling offset
+                # به‌روزرسانی شناسه آخرین پیام
                 offset_id = result.get(
                     "next_offset_id",
                     offset_id
                 )
 
-                # Update health information
                 last_success = time.time()
-                last_error = None
 
-                # Avoid unnecessary requests
+                # در صورت خالی بودن پیام‌ها کمی صبر کن
                 if not updates:
-                    stop_event.wait(1)
+                    stop_event.wait(2)
 
             except Exception as error:
 
@@ -320,11 +345,7 @@ def polling():
 
 @asynccontextmanager
 async def lifespan(app):
-    """
-    Start and stop the bot with FastAPI.
-    """
 
-    # Start polling thread
     if TOKEN:
 
         stop_event.clear()
@@ -344,7 +365,6 @@ async def lifespan(app):
 
     yield
 
-    # Stop polling when server shuts down
     stop_event.set()
 
 
@@ -354,7 +374,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="Magic Store",
-    version="1.0",
+    version="1.1",
     lifespan=lifespan
 )
 
