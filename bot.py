@@ -2,10 +2,12 @@ import time
 import threading
 
 from datetime import datetime
+from urllib.parse import urlparse
 
 from config import (
     ADMIN_ID,
-    POLLING_RETRY_DELAY
+    POLLING_RETRY_DELAY,
+    POLLING_IDLE_DELAY
 )
 
 from database import (
@@ -21,7 +23,6 @@ from database import (
 
 from rubika import (
     api,
-    send,
     safe_send,
     button,
     row,
@@ -35,7 +36,13 @@ from rubika import (
 
 polling_lock = threading.Lock()
 
-running = True
+stop_event = threading.Event()
+
+polling_thread = None
+
+last_poll_success = None
+
+last_poll_error = None
 
 
 # =====================================
@@ -99,15 +106,18 @@ CATEGORIES = {
 
 
 # =====================================
-# ADMIN
+# ADMIN SECURITY
 # =====================================
 
 def is_admin(sender_id):
 
-    return (
-        bool(ADMIN_ID)
-        and str(sender_id) == ADMIN_ID
-    )
+    if not ADMIN_ID:
+        return False
+
+    if sender_id is None:
+        return False
+
+    return str(sender_id).strip() == str(ADMIN_ID).strip()
 
 
 # =====================================
@@ -260,7 +270,10 @@ def show_current_step(user_id, chat_id):
             "🔗 لینک دانلود مستقیم APK را ارسال کن:",
 
         "apk_file":
-            "📁 فایل APK را همین‌جا ارسال کن."
+            "📁 فایل APK را همین‌جا ارسال کن:",
+
+        "edit_category":
+            "📂 دسته‌بندی جدید را انتخاب کن:"
     }
 
     if step in ["category", "edit_category"]:
@@ -347,10 +360,18 @@ def cancel_registration(user_id, chat_id):
 
 def valid_url(value):
 
-    return (
-        value.startswith("https://")
-        or value.startswith("http://")
-    )
+    try:
+
+        parsed = urlparse(value)
+
+        return (
+            parsed.scheme in ["http", "https"]
+            and bool(parsed.netloc)
+        )
+
+    except Exception:
+
+        return False
 
 
 # =====================================
@@ -543,13 +564,17 @@ def finish_registration(user_id, chat_id):
         result = cur.fetchone()
 
         if not result or result["step"] != "confirm":
-
-            con.close()
             return
 
         import json
 
         data = json.loads(result["data"])
+
+        if not isinstance(data, dict):
+            return
+
+        if not data.get("name"):
+            return
 
         cur.execute(
             """
@@ -893,9 +918,9 @@ def handle_file(user_id, chat_id, message):
 
 def show_status(user_id, chat_id):
 
-    rows = get_user_requests(user_id)
+    items = get_user_requests(user_id)
 
-    if not rows:
+    if not items:
 
         safe_send(
             chat_id,
@@ -907,17 +932,17 @@ def show_status(user_id, chat_id):
 
     result = "📦 درخواست‌های شما:\n\n"
 
-    for item in rows:
+    statuses = {
 
-        statuses = {
+        "pending": "⏳ در انتظار بررسی",
 
-            "pending": "⏳ در انتظار بررسی",
+        "approved": "✅ تأیید شده",
 
-            "approved": "✅ تأیید شده",
+        "rejected": "❌ رد شده"
 
-            "rejected": "❌ رد شده"
+    }
 
-        }
+    for item in items:
 
         status = statuses.get(
             item["status"],
@@ -1108,7 +1133,7 @@ def admin_approve(chat_id, request_id):
             FROM requests
             WHERE id=?
             """,
-            (request_id,)
+            (int(request_id),)
         )
 
         item = cur.fetchone()
@@ -1129,7 +1154,7 @@ def admin_approve(chat_id, request_id):
             SET status='approved'
             WHERE id=? AND status='pending'
             """,
-            (request_id,)
+            (int(request_id),)
         )
 
         if cur.rowcount == 0:
@@ -1170,6 +1195,9 @@ def admin_approve(chat_id, request_id):
 
 def admin_reject_start(user_id, chat_id, request_id):
 
+    if not is_admin(user_id):
+        return
+
     set_state(
         user_id,
         "admin_reject_reason",
@@ -1191,8 +1219,6 @@ def admin_reject_start(user_id, chat_id, request_id):
 
 def reject_request(chat_id, request_id, reason):
 
-    from database import get_request
-
     con = db()
 
     try:
@@ -1205,7 +1231,7 @@ def reject_request(chat_id, request_id, reason):
             FROM requests
             WHERE id=?
             """,
-            (request_id,)
+            (int(request_id),)
         )
 
         item = cur.fetchone()
@@ -1226,7 +1252,7 @@ def reject_request(chat_id, request_id, reason):
             SET status='rejected'
             WHERE id=? AND status='pending'
             """,
-            (request_id,)
+            (int(request_id),)
         )
 
         if cur.rowcount == 0:
@@ -1266,12 +1292,19 @@ def reject_request(chat_id, request_id, reason):
 
 def admin_reject_finish(user_id, chat_id, reason):
 
+    if not is_admin(user_id):
+        return
+
     state = get_state(user_id)
 
     if not state:
         return
 
     request_id = state["data"].get("request_id")
+
+    if not request_id:
+        clear_state(user_id)
+        return
 
     clear_state(user_id)
 
@@ -1401,7 +1434,7 @@ def handle_button(user_id, chat_id, button_id):
         show_current_step(user_id, chat_id)
         return True
 
-    # مدیریت
+    # مدیریت: بررسی مجوز قبل از هر عملیات
 
     if button_id.startswith("admin_"):
 
@@ -1710,25 +1743,17 @@ def extract_button_id(update, message):
 
     ]
 
-    aux = message.get("aux_data")
+    for source in [message, update]:
 
-    if isinstance(aux, dict):
+        aux = source.get("aux_data")
 
-        candidates.extend([
-            aux.get("button_id"),
-            aux.get("buttonId"),
-            aux.get("data")
-        ])
+        if isinstance(aux, dict):
 
-    aux = update.get("aux_data")
-
-    if isinstance(aux, dict):
-
-        candidates.extend([
-            aux.get("button_id"),
-            aux.get("buttonId"),
-            aux.get("data")
-        ])
+            candidates.extend([
+                aux.get("button_id"),
+                aux.get("buttonId"),
+                aux.get("data")
+            ])
 
     for value in candidates:
 
@@ -1974,10 +1999,32 @@ def handle_message(update):
 
 
 # =====================================
-# POLLING
+# POLLING STATUS
+# =====================================
+
+def get_polling_status():
+
+    thread = polling_thread
+
+    return {
+        "running": bool(
+            thread and thread.is_alive()
+        ),
+
+        "last_success": last_poll_success,
+
+        "last_error": last_poll_error
+    }
+
+
+# =====================================
+# POLLING LOOP
 # =====================================
 
 def polling():
+
+    global last_poll_success
+    global last_poll_error
 
     if not polling_lock.acquire(blocking=False):
 
@@ -1985,13 +2032,16 @@ def polling():
 
         return
 
-    offset_id = None
-
     print("Rubika polling started.")
+
+    retry_delay = max(
+        1,
+        POLLING_RETRY_DELAY
+    )
 
     try:
 
-        while running:
+        while not stop_event.is_set():
 
             try:
 
@@ -1999,7 +2049,13 @@ def polling():
                     "limit": 100
                 }
 
-                if offset_id:
+                offset_id = getattr(
+                    polling,
+                    "offset_id",
+                    None
+                )
+
+                if offset_id is not None:
 
                     data["offset_id"] = offset_id
 
@@ -2008,11 +2064,35 @@ def polling():
                     data
                 )
 
-                updates = result.get("updates", [])
+                if not isinstance(result, dict):
+
+                    raise Exception(
+                        "Invalid getUpdates response"
+                    )
+
+                last_poll_success = datetime.now().isoformat()
+
+                last_poll_error = None
+
+                retry_delay = max(
+                    1,
+                    POLLING_RETRY_DELAY
+                )
+
+                updates = result.get(
+                    "updates",
+                    []
+                )
+
+                if not isinstance(updates, list):
+
+                    raise Exception(
+                        "Invalid updates format"
+                    )
 
                 for update in updates:
 
-                    if not running:
+                    if stop_event.is_set():
                         break
 
                     try:
@@ -2026,21 +2106,40 @@ def polling():
                             error
                         )
 
-                new_offset = result.get("next_offset_id")
+                new_offset = result.get(
+                    "next_offset_id"
+                )
 
-                if new_offset:
+                if new_offset is not None:
 
-                    offset_id = new_offset
+                    polling.offset_id = new_offset
+
+                if not updates:
+
+                    stop_event.wait(
+                        POLLING_IDLE_DELAY
+                    )
+
+                elif new_offset is None:
+
+                    stop_event.wait(1)
 
             except Exception as error:
+
+                last_poll_error = str(error)
 
                 print(
                     "Polling error:",
                     error
                 )
 
-                time.sleep(
-                    POLLING_RETRY_DELAY
+                stop_event.wait(
+                    retry_delay
+                )
+
+                retry_delay = min(
+                    retry_delay * 2,
+                    60
                 )
 
     finally:
@@ -2048,3 +2147,41 @@ def polling():
         polling_lock.release()
 
         print("Polling stopped.")
+
+
+# =====================================
+# START POLLING
+# =====================================
+
+def start_polling():
+
+    global polling_thread
+
+    if polling_thread and polling_thread.is_alive():
+
+        print("Polling thread is already active.")
+
+        return
+
+    stop_event.clear()
+
+    polling_thread = threading.Thread(
+        target=polling,
+        daemon=True,
+        name="RubikaPolling"
+    )
+
+    polling_thread.start()
+
+    print("Polling thread started.")
+
+
+# =====================================
+# STOP POLLING
+# =====================================
+
+def stop_polling():
+
+    stop_event.set()
+
+    print("Polling stop requested.")
