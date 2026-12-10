@@ -28,13 +28,67 @@ stop_event = threading.Event()
 
 session = requests.Session()
 
-# کنترل فاصله ارسال پیام‌ها
 send_lock = threading.Lock()
 last_send_time = 0
 
+# وضعیت انتظار کاربران
+user_states = {}
+
+state_lock = threading.Lock()
+
 
 # ==========================================
-# RUBIKA API
+# KEYBOARDS
+# ==========================================
+
+def main_keyboard():
+
+    return {
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+        "rows": [
+
+            {
+                "buttons": [
+                    {
+                        "id": "get_id",
+                        "type": "Simple",
+                        "button_text": "🔎 دریافت شناسه"
+                    }
+                ]
+            },
+
+            {
+                "buttons": [
+                    {
+                        "id": "help",
+                        "type": "Simple",
+                        "button_text": "📚 راهنما"
+                    },
+                    {
+                        "id": "myid",
+                        "type": "Simple",
+                        "button_text": "👤 شناسه من"
+                    }
+                ]
+            },
+
+            {
+                "buttons": [
+                    {
+                        "id": "about",
+                        "type": "Simple",
+                        "button_text": "ℹ️ درباره ربات"
+                    }
+                ]
+            }
+
+        ]
+    }
+
+
+# ==========================================
+# API REQUEST
 # ==========================================
 
 def api(method, data=None):
@@ -42,10 +96,8 @@ def api(method, data=None):
     if not TOKEN:
         raise Exception("BOT_TOKEN is missing")
 
-    url = f"{API_URL}/{method}"
-
     response = session.post(
-        url,
+        f"{API_URL}/{method}",
         json=data or {},
         timeout=API_TIMEOUT
     )
@@ -58,7 +110,7 @@ def api(method, data=None):
         raise Exception("Invalid API response")
 
     if result.get("status") != "OK":
-        raise Exception(f"Rubika API Error: {result}")
+        raise Exception(str(result))
 
     return result.get("data", {})
 
@@ -67,33 +119,50 @@ def api(method, data=None):
 # SEND MESSAGE
 # ==========================================
 
-def send_message(chat_id, text):
+def send_message(
+    chat_id,
+    text,
+    keyboard=None,
+    keyboard_type=None
+):
 
     global last_send_time
     global last_error
 
     with send_lock:
 
-        # فاصله بین ارسال پیام‌ها
         elapsed = time.time() - last_send_time
 
         if elapsed < SEND_INTERVAL:
             time.sleep(SEND_INTERVAL - elapsed)
 
-        # تلاش مجدد در صورت محدودیت روبیکا
+        data = {
+            "chat_id": str(chat_id),
+            "text": str(text)
+        }
+
+        if keyboard:
+
+            if keyboard_type == "inline":
+
+                data["inline_keypad"] = keyboard
+
+            else:
+
+                data["chat_keypad"] = keyboard
+                data["chat_keypad_type"] = "New"
+
+        elif keyboard_type == "remove":
+
+            data["chat_keypad_type"] = "Remove"
+
         delays = [5, 10, 20, 30]
 
         for attempt in range(len(delays) + 1):
 
             try:
 
-                result = api(
-                    "sendMessage",
-                    {
-                        "chat_id": str(chat_id),
-                        "text": str(text)
-                    }
-                )
+                result = api("sendMessage", data)
 
                 last_send_time = time.time()
                 last_error = None
@@ -110,20 +179,16 @@ def send_message(chat_id, text):
                         last_error = error_text
                         raise
 
-                    wait_time = delays[attempt]
+                    wait = delays[attempt]
 
-                    print(
-                        f"Rate limit detected. Waiting {wait_time}s"
-                    )
+                    print("Rate limit. Waiting:", wait)
 
-                    time.sleep(wait_time)
+                    time.sleep(wait)
 
                     continue
 
                 last_error = error_text
                 raise
-
-        return None
 
 
 # ==========================================
@@ -136,48 +201,239 @@ def get_updates(offset_id=None):
         "limit": 10
     }
 
-    if offset_id is not None:
+    if offset_id:
         data["offset_id"] = str(offset_id)
 
     return api("getUpdates", data)
 
 
 # ==========================================
-# ADMIN AUTHENTICATION
+# GET CHAT
+# ==========================================
+
+def get_chat_id(username):
+
+    result = api(
+        "getChat",
+        {
+            "chat_id": username
+        }
+    )
+
+    chat = result.get("chat", {})
+
+    if isinstance(chat, dict):
+
+        return (
+            chat.get("chat_id")
+            or chat.get("id")
+        )
+
+    return result.get("chat_id")
+
+
+# ==========================================
+# ADMIN
 # ==========================================
 
 def is_admin(user_id):
 
-    if not ADMIN_ID or not user_id:
-        return False
+    return (
+        bool(ADMIN_ID)
+        and str(user_id) == ADMIN_ID
+    )
 
-    return str(user_id) == ADMIN_ID
 
-
-# ==========================================
-# ADMIN COMMANDS
-# ==========================================
-
-def handle_admin(sender_id, chat_id, text):
-
-    if text != "/admin":
-        return False
-
-    if not is_admin(sender_id):
-
-        send_message(
-            chat_id,
-            "شما دسترسی مدیریت ندارید."
-        )
-
-        return True
+def admin_panel(chat_id):
 
     send_message(
         chat_id,
-        "پنل مدیریت Magic Store فعال است. ✅"
+        "🛠 پنل مدیریت FunBox\n\n"
+        "وضعیت ربات: فعال ✅\n"
+        "سیستم دریافت پیام: فعال\n\n"
+        "برای بازگشت از منوی اصلی استفاده کنید.",
+        main_keyboard()
     )
 
-    return True
+
+# ==========================================
+# START MENU
+# ==========================================
+
+def start_menu(chat_id):
+
+    send_message(
+        chat_id,
+
+        "سلام! 👋\n\n"
+        "به FunBox خوش آمدی.\n\n"
+        "اینجا مجموعه‌ای از ابزارها و "
+        "سرگرمی‌های روبیکا قرار می‌گیره.\n\n"
+        "از منوی زیر یک گزینه انتخاب کن:",
+
+        main_keyboard()
+    )
+
+
+# ==========================================
+# USER ID
+# ==========================================
+
+def show_user_id(chat_id, sender_id):
+
+    send_message(
+        chat_id,
+
+        "👤 شناسه کاربری شما:\n\n"
+        f"{sender_id}\n\n"
+        "می‌تونی شناسه رو کپی کنی."
+    )
+
+
+# ==========================================
+# USERNAME SEARCH
+# ==========================================
+
+def request_username(chat_id, sender_id):
+
+    with state_lock:
+
+        user_states[str(sender_id)] = "waiting_username"
+
+    send_message(
+        chat_id,
+
+        "🔎 دریافت شناسه\n\n"
+
+        "نام کاربری کاربر یا کانال موردنظرت "
+        "رو ارسال کن.\n\n"
+
+        "مثال:\n"
+        "@username\n\n"
+
+        "برای لغو عملیات /cancel رو بفرست."
+    )
+
+
+def process_username(chat_id, sender_id, username):
+
+    username = username.strip()
+
+    if not username.startswith("@"):
+
+        send_message(
+            chat_id,
+            "❌ نام کاربری باید با @ شروع بشه."
+        )
+
+        return
+
+    if len(username) < 2 or len(username) > 100:
+
+        send_message(
+            chat_id,
+            "❌ نام کاربری معتبر نیست."
+        )
+
+        return
+
+    send_message(
+        chat_id,
+        "⏳ در حال جستجوی شناسه..."
+    )
+
+    try:
+
+        result_id = get_chat_id(username)
+
+        if not result_id:
+
+            send_message(
+                chat_id,
+
+                "❌ شناسه پیدا نشد.\n\n"
+                "ممکنه نام کاربری اشتباه باشه "
+                "یا API روبیکا از جستجوی این حساب پشتیبانی نکنه."
+            )
+
+            return
+
+        send_message(
+            chat_id,
+
+            "✅ شناسه با موفقیت دریافت شد!\n\n"
+
+            f"🔹 نام کاربری: {username}\n\n"
+
+            "🆔 شناسه:\n"
+
+            f"{result_id}\n\n"
+
+            "برای استفاده، شناسه بالا رو کپی کن.",
+
+            main_keyboard()
+        )
+
+    except Exception as error:
+
+        print("Username Error:", error)
+
+        send_message(
+            chat_id,
+
+            "❌ دریافت شناسه ناموفق بود.\n\n"
+
+            "دلایل احتمالی:\n"
+            "• نام کاربری اشتباه است.\n"
+            "• حساب قابل دسترسی نیست.\n"
+            "• API روبیکا این جستجو را پشتیبانی نمی‌کند."
+        )
+
+
+# ==========================================
+# HELP
+# ==========================================
+
+def show_help(chat_id):
+
+    send_message(
+        chat_id,
+
+        "📚 راهنمای FunBox\n\n"
+
+        "🔎 دریافت شناسه:\n"
+        "نام کاربری با @ ارسال کن.\n\n"
+
+        "👤 شناسه من:\n"
+        "شناسه حساب خودت رو دریافت کن.\n\n"
+
+        "/start - منوی اصلی\n"
+        "/myid - شناسه کاربری\n"
+        "/admin - پنل مدیریت\n"
+        "/cancel - لغو عملیات",
+
+        main_keyboard()
+    )
+
+
+# ==========================================
+# ABOUT
+# ==========================================
+
+def show_about(chat_id):
+
+    send_message(
+        chat_id,
+
+        "🎮 FunBox\n\n"
+
+        "مجموعه ابزارها و سرگرمی‌های روبیکا.\n\n"
+
+        "نسخه: 1.0\n"
+        "وضعیت: فعال ✅",
+
+        main_keyboard()
+    )
 
 
 # ==========================================
@@ -204,7 +460,7 @@ def handle_message(update):
 
     text = message.get("text", "")
 
-    if not chat_id:
+    if not chat_id or not sender_id:
         return
 
     if not isinstance(text, str):
@@ -217,49 +473,128 @@ def handle_message(update):
 
     print("Message received:", text)
 
-    # شناسه کاربر
-    if text == "/myid":
+    user_key = str(sender_id)
+
+    # لغو عملیات
+    if text == "/cancel":
+
+        with state_lock:
+            user_states.pop(user_key, None)
 
         send_message(
             chat_id,
-            f"شناسه کاربری شما:\n{sender_id}"
+            "عملیات لغو شد. ✅",
+            main_keyboard()
         )
 
         return
 
-    # دستورات مدیریت
-    if handle_admin(sender_id, chat_id, text):
-        return
-
-    # شروع ربات
+    # شروع
     if text == "/start":
 
-        send_message(
+        with state_lock:
+            user_states.pop(user_key, None)
+
+        start_menu(chat_id)
+
+        return
+
+    # شناسه کاربر
+    if text == "/myid" or text == "👤 شناسه من":
+
+        show_user_id(chat_id, sender_id)
+
+        return
+
+    # مدیریت
+    if text == "/admin":
+
+        if is_admin(sender_id):
+
+            admin_panel(chat_id)
+
+        else:
+
+            send_message(
+                chat_id,
+                "⛔ دسترسی مدیریت ندارید."
+            )
+
+        return
+
+    # راهنما
+    if text == "📚 راهنما":
+
+        show_help(chat_id)
+
+        return
+
+    # درباره
+    if text == "ℹ️ درباره ربات":
+
+        show_about(chat_id)
+
+        return
+
+    # منوی اصلی
+    if text == "🏠 منوی اصلی":
+
+        with state_lock:
+            user_states.pop(user_key, None)
+
+        start_menu(chat_id)
+
+        return
+
+    # درخواست شناسه
+    if text == "🔎 دریافت شناسه":
+
+        request_username(chat_id, sender_id)
+
+        return
+
+    # بررسی وضعیت کاربر
+    with state_lock:
+
+        state = user_states.get(user_key)
+
+    if state == "waiting_username":
+
+        with state_lock:
+            user_states.pop(user_key, None)
+
+        process_username(
             chat_id,
-            "سلام! 👋\n"
-            "به ربات Magic Store خوش آمدی.\n\n"
-            "برای تست اتصال دستور /test را ارسال کن."
+            sender_id,
+            text
         )
 
-    # تست اتصال
-    elif text == "/test":
+        return
 
-        send_message(
+    # ورودی مستقیم username
+    if text.startswith("@"):
+
+        process_username(
             chat_id,
-            "اتصال ربات موفق بود! ✅"
+            sender_id,
+            text
         )
 
-    # پیام‌های ناشناخته
-    else:
+        return
 
-        send_message(
-            chat_id,
-            "پیام شما دریافت شد."
-        )
+    # پیام ناشناخته
+    send_message(
+        chat_id,
+
+        "متوجه پیامت نشدم! 🤔\n\n"
+        "از دکمه‌های منو استفاده کن.",
+
+        main_keyboard()
+    )
 
 
 # ==========================================
-# POLLING SYSTEM
+# POLLING
 # ==========================================
 
 def polling():
@@ -270,7 +605,7 @@ def polling():
 
     offset_id = None
 
-    print("Magic Store Bot Started")
+    print("FunBox Started")
 
     bot_running = True
 
@@ -290,7 +625,6 @@ def polling():
                 if not isinstance(updates, list):
                     raise Exception("Invalid updates list")
 
-                # پردازش ترتیبی پیام‌ها
                 for update in updates:
 
                     if stop_event.is_set():
@@ -304,20 +638,16 @@ def polling():
 
                         last_error = str(error)
 
-                        print(
-                            "Message Error:",
-                            error
-                        )
+                        print("Message Error:", error)
 
-                # به‌روزرسانی شناسه آخرین پیام
                 offset_id = result.get(
                     "next_offset_id",
                     offset_id
                 )
 
                 last_success = time.time()
+                last_error = None
 
-                # در صورت خالی بودن پیام‌ها کمی صبر کن
                 if not updates:
                     stop_event.wait(2)
 
@@ -325,10 +655,7 @@ def polling():
 
                 last_error = str(error)
 
-                print(
-                    "Polling Error:",
-                    error
-                )
+                print("Polling Error:", error)
 
                 stop_event.wait(POLLING_DELAY)
 
@@ -340,7 +667,7 @@ def polling():
 
 
 # ==========================================
-# FASTAPI LIFECYCLE
+# FASTAPI LIFESPAN
 # ==========================================
 
 @asynccontextmanager
@@ -357,7 +684,7 @@ async def lifespan(app):
 
         thread.start()
 
-        print("Magic Store Server Started")
+        print("FunBox Server Started")
 
     else:
 
@@ -369,38 +696,39 @@ async def lifespan(app):
 
 
 # ==========================================
-# FASTAPI APPLICATION
+# FASTAPI APP
 # ==========================================
 
 app = FastAPI(
-    title="Magic Store",
-    version="1.1",
+    title="FunBox",
+    version="1.0",
     lifespan=lifespan
 )
 
 
 # ==========================================
-# HOME ROUTE
+# HOME
 # ==========================================
 
 @app.get("/")
 def home():
 
     return {
-        "project": "Magic Store",
+        "project": "FunBox",
+        "version": "1.0",
         "status": "running"
     }
 
 
 # ==========================================
-# HEALTH CHECK
+# HEALTH
 # ==========================================
 
 @app.get("/health")
 def health():
 
     return {
-        "project": "Magic Store",
+        "project": "FunBox",
         "server": "running",
         "token_configured": bool(TOKEN),
         "admin_configured": bool(ADMIN_ID),
@@ -411,5 +739,5 @@ def health():
 
 
 # ==========================================
-# END OF FILE
+# END
 # ==========================================
