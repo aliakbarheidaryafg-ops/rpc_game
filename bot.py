@@ -1,40 +1,66 @@
 import time
+
 from rubika import get_updates, send_message
 from admin import handle_admin
 from database import init_db
 
-def handle_message(message):
-    sender = message.get("sender_id")
-    text = message.get("text", "")
-    chat = message.get("chat_id")
 
-    if not chat:
+def handle_message(update):
+
+    message = update.get("new_message", {})
+
+    if not message:
         return
 
-    if handle_admin(sender, chat, text):
+    chat_id = update.get("chat_id")
+    sender_id = message.get("sender_id")
+    text = message.get("text", "").strip()
+
+    if not chat_id:
+        return
+
+    print("Message received:", text)
+
+    if handle_admin(sender_id, chat_id, text):
         return
 
     if text == "/start":
-        send_message(chat, "سلام! ربات Magic Store فعاله.")
+        send_message(
+            chat_id,
+            "سلام! 👋\nبه ربات Magic Store خوش آمدی."
+        )
+
     elif text == "/test":
-        send_message(chat, "اتصال ربات موفق بود!")
+        send_message(chat_id, "اتصال ربات موفق است! ✅")
+
+    else:
+        send_message(chat_id, "پیام شما دریافت شد.")
+
 
 def start_bot():
+
     init_db()
-    last_id = None
+
+    offset_id = None
 
     print("Magic Store Bot Started")
 
     while True:
         try:
-            updates = get_updates(last_id)
+            result = get_updates(offset_id)
+
+            updates = result.get("updates", [])
+
+            offset_id = result.get(
+                "next_offset_id",
+                offset_id
+            )
 
             for update in updates:
-                last_id = update.get("update_id")
-
-                message = update.get("message")
-                if message:
-                    handle_message(message)
+                try:
+                    handle_message(update)
+                except Exception as error:
+                    print("Message Error:", error)
 
         except Exception as error:
             print("Polling Error:", error)
