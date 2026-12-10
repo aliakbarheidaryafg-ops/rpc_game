@@ -3,234 +3,393 @@ import time
 import threading
 import requests
 
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
-=========================
 
-CONFIG
-
-=========================
+# ==========================================
+# CONFIGURATION
+# ==========================================
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
 API_URL = f"https://botapi.rubika.ir/v3/{TOKEN}"
 
-app = FastAPI(title="Magic Store")
+# Request timeout in seconds
+API_TIMEOUT = 40
 
-session = requests.Session()
+# Polling retry delay
+POLLING_DELAY = 5
 
+# Shared bot status
 bot_running = False
 last_error = None
 last_success = None
 
-=========================
+# Stop polling when server shuts down
+stop_event = threading.Event()
 
-RUBIKA API
+# HTTP session
+session = requests.Session()
 
-=========================
+
+# ==========================================
+# RUBIKA API
+# ==========================================
 
 def api(method, data=None):
+    """
+    Send a request to Rubika Bot API.
+    """
 
-if not TOKEN:
-    raise Exception("BOT_TOKEN is missing")
+    if not TOKEN:
+        raise Exception("BOT_TOKEN is missing")
 
-response = session.post(
-    f"{API_URL}/{method}",
-    json=data or {},
-    timeout=40
-)
+    url = f"{API_URL}/{method}"
 
-response.raise_for_status()
+    response = session.post(
+        url,
+        json=data or {},
+        timeout=API_TIMEOUT
+    )
 
-result = response.json()
+    response.raise_for_status()
 
-if result.get("status") != "OK":
-    raise Exception(str(result))
+    result = response.json()
 
-return result.get("data", {})
+    if not isinstance(result, dict):
+        raise Exception("Invalid API response")
+
+    if result.get("status") != "OK":
+        raise Exception(f"Rubika API Error: {result}")
+
+    return result.get("data", {})
+
+
+# ==========================================
+# SEND MESSAGE
+# ==========================================
 
 def send_message(chat_id, text):
+    """
+    Send a text message to a chat.
+    """
 
-return api("sendMessage", {
-    "chat_id": str(chat_id),
-    "text": str(text)
-})
+    return api(
+        "sendMessage",
+        {
+            "chat_id": str(chat_id),
+            "text": str(text)
+        }
+    )
+
+
+# ==========================================
+# GET UPDATES
+# ==========================================
 
 def get_updates(offset_id=None):
+    """
+    Receive new updates from Rubika.
+    """
 
-data = {"limit": 20}
+    data = {
+        "limit": 20
+    }
 
-if offset_id:
-    data["offset_id"] = str(offset_id)
+    if offset_id is not None:
+        data["offset_id"] = str(offset_id)
 
-return api("getUpdates", data)
+    return api("getUpdates", data)
 
-=========================
 
-ADMIN
-
-=========================
+# ==========================================
+# ADMIN AUTHENTICATION
+# ==========================================
 
 def is_admin(user_id):
+    """
+    Check administrator identity.
+    """
 
-return (
-    bool(ADMIN_ID)
-    and bool(user_id)
-    and str(user_id) == ADMIN_ID
-)
+    if not ADMIN_ID or not user_id:
+        return False
+
+    return str(user_id) == ADMIN_ID
+
+
+# ==========================================
+# ADMIN COMMANDS
+# ==========================================
 
 def handle_admin(sender_id, chat_id, text):
+    """
+    Handle administrator commands.
+    """
 
-if text != "/admin":
-    return False
+    if text != "/admin":
+        return False
 
-if not is_admin(sender_id):
-    send_message(chat_id, "شما دسترسی مدیریت ندارید.")
+    if not is_admin(sender_id):
+
+        send_message(
+            chat_id,
+            "شما دسترسی مدیریت ندارید."
+        )
+
+        return True
+
+    send_message(
+        chat_id,
+        "پنل مدیریت Magic Store فعال است. ✅"
+    )
+
     return True
 
-send_message(chat_id, "پنل مدیریت Magic Store فعال است.")
 
-return True
-
-=========================
-
-MESSAGE HANDLER
-
-=========================
+# ==========================================
+# MESSAGE HANDLER
+# ==========================================
 
 def handle_message(update):
+    """
+    Process incoming messages.
+    """
 
-message = update.get("new_message") or {}
-
-if not message:
-    return
-
-chat_id = update.get("chat_id")
-sender_id = message.get("sender_id")
-text = message.get("text", "").strip()
-
-if not chat_id or not text:
-    return
-
-print("Message received:", text)
-
-if handle_admin(sender_id, chat_id, text):
-    return
-
-if text == "/start":
-
-    send_message(
-        chat_id,
-        "سلام! 👋\n"
-        "به ربات Magic Store خوش آمدی.\n\n"
-        "برای تست اتصال دستور /test را ارسال کن."
+    # Read message data
+    message = (
+        update.get("new_message")
+        or update.get("message")
+        or {}
     )
 
-elif text == "/test":
+    if not isinstance(message, dict):
+        return
 
-    send_message(
-        chat_id,
-        "اتصال ربات موفق بود! ✅"
+    # Extract chat and sender information
+    chat_id = (
+        update.get("chat_id")
+        or message.get("chat_id")
     )
 
-else:
+    sender_id = message.get("sender_id")
 
-    send_message(
-        chat_id,
-        "پیام شما دریافت شد."
-    )
+    # Extract message text
+    text = message.get("text", "")
 
-=========================
+    if not chat_id:
+        return
 
-POLLING
+    if not isinstance(text, str):
+        return
 
-=========================
+    text = text.strip()
+
+    if not text:
+        return
+
+    print("Message received:", text)
+
+    # Get user ID
+    if text == "/myid":
+
+        send_message(
+            chat_id,
+            f"شناسه کاربری شما:\n{sender_id}"
+        )
+
+        return
+
+    # Handle administrator commands
+    if handle_admin(sender_id, chat_id, text):
+        return
+
+    # Start command
+    if text == "/start":
+
+        send_message(
+            chat_id,
+            "سلام! 👋\n"
+            "به ربات Magic Store خوش آمدی.\n\n"
+            "برای تست اتصال دستور /test را ارسال کن."
+        )
+
+    # Test command
+    elif text == "/test":
+
+        send_message(
+            chat_id,
+            "اتصال ربات موفق بود! ✅"
+        )
+
+    # Unknown commands and messages
+    else:
+
+        send_message(
+            chat_id,
+            "پیام شما دریافت شد."
+        )
+
+
+# ==========================================
+# POLLING SYSTEM
+# ==========================================
 
 def polling():
+    """
+    Continuously receive updates from Rubika.
+    """
 
-global bot_running
-global last_error
-global last_success
+    global bot_running
+    global last_error
+    global last_success
 
-offset_id = None
+    offset_id = None
 
-print("Magic Store Bot Started")
+    print("Magic Store Bot Started")
 
-bot_running = True
-
-while True:
+    bot_running = True
 
     try:
 
-        result = get_updates(offset_id)
-
-        updates = result.get("updates", [])
-
-        for update in updates:
+        while not stop_event.is_set():
 
             try:
-                handle_message(update)
+
+                # Receive updates
+                result = get_updates(offset_id)
+
+                if not isinstance(result, dict):
+                    raise Exception("Invalid updates response")
+
+                updates = result.get("updates", [])
+
+                if not isinstance(updates, list):
+                    raise Exception("Invalid updates list")
+
+                # Process received updates
+                for update in updates:
+
+                    try:
+
+                        handle_message(update)
+
+                    except Exception as error:
+
+                        print(
+                            "Message Error:",
+                            error
+                        )
+
+                # Update polling offset
+                offset_id = result.get(
+                    "next_offset_id",
+                    offset_id
+                )
+
+                # Update health information
+                last_success = time.time()
+                last_error = None
+
+                # Avoid unnecessary requests
+                if not updates:
+                    stop_event.wait(1)
 
             except Exception as error:
-                print("Message Error:", error)
 
-        offset_id = result.get(
-            "next_offset_id",
-            offset_id
+                last_error = str(error)
+
+                print(
+                    "Polling Error:",
+                    error
+                )
+
+                stop_event.wait(POLLING_DELAY)
+
+    finally:
+
+        bot_running = False
+
+        print("Polling Stopped")
+
+
+# ==========================================
+# FASTAPI LIFECYCLE
+# ==========================================
+
+@asynccontextmanager
+async def lifespan(app):
+    """
+    Start and stop the bot with FastAPI.
+    """
+
+    # Start polling thread
+    if TOKEN:
+
+        stop_event.clear()
+
+        thread = threading.Thread(
+            target=polling,
+            daemon=True
         )
 
-        last_success = time.time()
-        last_error = None
+        thread.start()
 
-        if not updates:
-            time.sleep(1)
+        print("Magic Store Server Started")
 
-    except Exception as error:
+    else:
 
-        last_error = str(error)
+        print("ERROR: BOT_TOKEN is missing")
 
-        print("Polling Error:", error)
+    yield
 
-        time.sleep(5)
+    # Stop polling when server shuts down
+    stop_event.set()
 
-=========================
 
-FASTAPI
+# ==========================================
+# FASTAPI APPLICATION
+# ==========================================
 
-=========================
-
-@app.on_event("startup")
-def startup():
-
-if not TOKEN:
-    print("ERROR: BOT_TOKEN is missing")
-    return
-
-thread = threading.Thread(
-    target=polling,
-    daemon=True
+app = FastAPI(
+    title="Magic Store",
+    version="1.0",
+    lifespan=lifespan
 )
 
-thread.start()
 
-print("Magic Store Server Started")
+# ==========================================
+# HOME ROUTE
+# ==========================================
 
 @app.get("/")
 def home():
 
-return {
-    "project": "Magic Store",
-    "status": "running"
-}
+    return {
+        "project": "Magic Store",
+        "status": "running"
+    }
+
+
+# ==========================================
+# HEALTH CHECK
+# ==========================================
 
 @app.get("/health")
 def health():
 
-return {
-    "server": "running",
-    "token_configured": bool(TOKEN),
-    "polling": bot_running,
-    "last_success": last_success,
-    "last_error": last_error
-}
+    return {
+        "project": "Magic Store",
+        "server": "running",
+        "token_configured": bool(TOKEN),
+        "admin_configured": bool(ADMIN_ID),
+        "polling": bot_running,
+        "last_success": last_success,
+        "last_error": last_error
+    }
+
+
+# ==========================================
+# END OF FILE
+# ==========================================
