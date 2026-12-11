@@ -30,12 +30,10 @@ def api(method, data=None):
     if not isinstance(result, dict):
         raise Exception("Invalid API response")
 
-    # ثبت پاسخ واقعی ثبت Webhook
     if method == "updateBotEndpoints":
         print("WEBHOOK API RESPONSE:", result)
 
     if result.get("status") != "OK":
-
         raise Exception(
             f"Rubika API Error: {result}"
         )
@@ -52,14 +50,16 @@ def extract_message(update):
     if not isinstance(update, dict):
         return None
 
-    message = (
-        update.get("new_message")
-        or update.get("message")
-        or update.get("inline_message")
-    )
+    for key in (
+        "new_message",
+        "message",
+        "inline_message"
+    ):
 
-    if isinstance(message, dict):
-        return message
+        message = update.get(key)
+
+        if isinstance(message, dict):
+            return message
 
     return None
 
@@ -104,7 +104,6 @@ def get_message_text(message):
     if isinstance(text, str) and text.strip():
         return text.strip()
 
-    # بعضی دکمه‌ها متن را داخل aux_data می‌فرستند
     aux_data = message.get("aux_data")
 
     if isinstance(aux_data, dict):
@@ -193,7 +192,6 @@ def main_keyboard():
     return {
         "resize_keyboard": True,
         "one_time_keyboard": False,
-
         "rows": [
 
             {
@@ -211,7 +209,6 @@ def main_keyboard():
                         "help",
                         "📚 راهنما"
                     ),
-
                     make_button(
                         "myid",
                         "👤 شناسه من"
@@ -241,7 +238,6 @@ def admin_keyboard():
     return {
         "resize_keyboard": True,
         "one_time_keyboard": False,
-
         "rows": [
 
             {
@@ -333,6 +329,8 @@ def send_message(
             config.sent_count += 1
 
             config.last_error = None
+
+            config.last_success = time.time()
 
             return result
 
@@ -488,7 +486,7 @@ def show_user_id(chat_id, sender_id):
 # USERNAME LOOKUP
 # ==================================================
 
-def get_chat_id(username):
+def lookup_chat_id(username):
 
     result = api(
         "getChat",
@@ -577,7 +575,7 @@ def process_username(chat_id, username):
 
     try:
 
-        result_id = get_chat_id(username)
+        result_id = lookup_chat_id(username)
 
         if not result_id:
 
@@ -719,13 +717,17 @@ def handle_message(update):
     text = get_message_text(message)
 
     if not chat_id or not sender_id:
-        print("Invalid message: missing chat_id or sender_id")
+
+        print(
+            "Invalid message:",
+            "missing chat_id or sender_id"
+        )
+
         return
 
     if not text:
         return
 
-    # جلوگیری از پردازش تکراری
     if already_processed(update):
 
         print("Duplicate update ignored")
@@ -774,11 +776,8 @@ def handle_message(update):
         cancel_user_state(sender_id)
 
         if admin:
-
             admin_panel(chat_id)
-
         else:
-
             start_menu(chat_id)
 
         return
@@ -790,7 +789,6 @@ def handle_message(update):
     if text == "/admin":
 
         if admin:
-
             admin_panel(chat_id)
 
         else:
@@ -828,7 +826,6 @@ def handle_message(update):
     ):
 
         if admin:
-
             admin_status(chat_id)
 
         else:
@@ -851,7 +848,6 @@ def handle_message(update):
     ):
 
         if admin:
-
             admin_info(chat_id)
 
         else:
@@ -1001,7 +997,7 @@ def process_webhook_update(update):
     if not isinstance(update, dict):
         return
 
-    # ساختار تو در تو: update
+    # Nested update
     nested = update.get("update")
 
     if isinstance(nested, dict):
@@ -1010,7 +1006,7 @@ def process_webhook_update(update):
 
         return
 
-    # ساختار تو در تو: data
+    # Nested data
     data = update.get("data")
 
     if isinstance(data, dict):
@@ -1019,7 +1015,7 @@ def process_webhook_update(update):
 
         return
 
-    # ساختار آرایه‌ای updates
+    # Updates array
     updates = update.get("updates")
 
     if isinstance(updates, list):
@@ -1028,7 +1024,7 @@ def process_webhook_update(update):
 
         return
 
-    # انواع پیام
+    # Message types
     message_keys = (
         "new_message",
         "message",
