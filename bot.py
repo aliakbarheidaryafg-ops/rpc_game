@@ -2,21 +2,6 @@ import time
 import threading
 import config
 
-# ==================================================
-# TOOL IMPORTS
-# ==================================================
-
-from tools.my_id import show_user_id
-
-from tools.username_lookup import (
-    request_username,
-    process_username
-)
-
-from tools.help import show_help
-
-from tools.about import show_about
-
 
 # ==================================================
 # API CLIENT
@@ -37,7 +22,6 @@ def api(method, data=None):
 
     try:
         result = response.json()
-
     except Exception:
         raise Exception(
             f"Invalid JSON response: {response.text[:500]}"
@@ -50,7 +34,6 @@ def api(method, data=None):
         print("WEBHOOK API RESPONSE:", result)
 
     if result.get("status") != "OK":
-
         raise Exception(
             f"Rubika API Error: {result}"
         )
@@ -481,6 +464,216 @@ def start_menu(chat_id):
 
 
 # ==================================================
+# USER ID
+# ==================================================
+
+def show_user_id(chat_id, sender_id):
+
+    send_message(
+        chat_id,
+
+        "👤 شناسه کاربری شما:\n\n"
+
+        f"{sender_id}\n\n"
+
+        "این شناسه برای شناسایی حساب شما استفاده می‌شود.",
+
+        main_keyboard()
+    )
+
+
+# ==================================================
+# USERNAME LOOKUP
+# ==================================================
+
+def lookup_chat_id(username):
+
+    result = api(
+        "getChat",
+        {
+            "chat_id": username
+        }
+    )
+
+    chat = result.get("chat", {})
+
+    if not isinstance(chat, dict):
+        return None
+
+    return (
+        chat.get("chat_id")
+        or chat.get("user_id")
+        or chat.get("id")
+    )
+
+
+# ==================================================
+# REQUEST USERNAME
+# ==================================================
+
+def request_username(chat_id, sender_id):
+
+    with config.state_lock:
+
+        config.user_states[str(sender_id)] = {
+            "state": "waiting_username",
+            "time": time.time()
+        }
+
+    send_message(
+        chat_id,
+
+        "🔎 دریافت شناسه\n\n"
+
+        "نام کاربری کاربر یا کانال را بفرست.\n\n"
+
+        "مثال:\n"
+        "@username\n\n"
+
+        "برای لغو /cancel را ارسال کن.",
+
+        main_keyboard()
+    )
+
+
+# ==================================================
+# PROCESS USERNAME
+# ==================================================
+
+def process_username(chat_id, username):
+
+    username = username.strip()
+
+    if not username.startswith("@"):
+
+        send_message(
+            chat_id,
+
+            "❌ نام کاربری باید با @ شروع شود.",
+
+            main_keyboard()
+        )
+
+        return
+
+    if len(username) < 2 or len(username) > 100:
+
+        send_message(
+            chat_id,
+
+            "❌ طول نام کاربری معتبر نیست.",
+
+            main_keyboard()
+        )
+
+        return
+
+    send_message(
+        chat_id,
+        "⏳ در حال بررسی نام کاربری..."
+    )
+
+    try:
+
+        result_id = lookup_chat_id(username)
+
+        if not result_id:
+
+            send_message(
+                chat_id,
+
+                "❌ شناسه دریافت نشد.\n\n"
+
+                "ممکن است API روبیکا از جستجوی مستقیم "
+                "نام کاربری پشتیبانی نکند.",
+
+                main_keyboard()
+            )
+
+            return
+
+        send_message(
+            chat_id,
+
+            "✅ اطلاعات دریافت شد.\n\n"
+
+            f"نام کاربری: {username}\n\n"
+
+            f"شناسه:\n{result_id}",
+
+            main_keyboard()
+        )
+
+    except Exception as error:
+
+        print(
+            "Username Lookup Error:",
+            error
+        )
+
+        send_message(
+            chat_id,
+
+            "❌ دریافت شناسه ناموفق بود.\n\n"
+
+            "پاسخ API:\n\n"
+
+            f"{str(error)[:700]}",
+
+            main_keyboard()
+        )
+
+
+# ==================================================
+# HELP
+# ==================================================
+
+def show_help(chat_id):
+
+    send_message(
+        chat_id,
+
+        "📚 راهنمای FunBox\n\n"
+
+        "🔎 دریافت شناسه:\n"
+        "نام کاربری با @ ارسال کن.\n\n"
+
+        "👤 شناسه من:\n"
+        "شناسه حساب خودت را دریافت کن.\n\n"
+
+        "/start - منوی اصلی\n"
+        "/myid - شناسه کاربری\n"
+        "/admin - پنل مدیریت\n"
+        "/cancel - لغو عملیات",
+
+        main_keyboard()
+    )
+
+
+# ==================================================
+# ABOUT
+# ==================================================
+
+def show_about(chat_id):
+
+    send_message(
+        chat_id,
+
+        "🎮 FunBox\n\n"
+
+        "مجموعه ابزارها و سرگرمی‌های روبیکا.\n\n"
+
+        "نسخه: 2.0\n\n"
+
+        "حالت ارتباطی: Webhook\n\n"
+
+        "وضعیت: فعال ✅",
+
+        main_keyboard()
+    )
+
+
+# ==================================================
 # USER STATE MANAGEMENT
 # ==================================================
 
@@ -668,7 +861,7 @@ def handle_message(update):
         return
 
     # ======================================
-    # USER ID TOOL
+    # USER ID
     # ======================================
 
     if text in (
@@ -681,15 +874,13 @@ def handle_message(update):
 
         show_user_id(
             chat_id,
-            sender_id,
-            send_message,
-            main_keyboard
+            sender_id
         )
 
         return
 
     # ======================================
-    # HELP TOOL
+    # HELP
     # ======================================
 
     if text in (
@@ -699,16 +890,12 @@ def handle_message(update):
 
         cancel_user_state(sender_id)
 
-        show_help(
-            chat_id,
-            send_message,
-            main_keyboard
-        )
+        show_help(chat_id)
 
         return
 
     # ======================================
-    # ABOUT TOOL
+    # ABOUT
     # ======================================
 
     if text in (
@@ -718,16 +905,12 @@ def handle_message(update):
 
         cancel_user_state(sender_id)
 
-        show_about(
-            chat_id,
-            send_message,
-            main_keyboard
-        )
+        show_about(chat_id)
 
         return
 
     # ======================================
-    # GET ID TOOL
+    # GET ID
     # ======================================
 
     if text in (
@@ -737,9 +920,7 @@ def handle_message(update):
 
         request_username(
             chat_id,
-            sender_id,
-            send_message,
-            main_keyboard
+            sender_id
         )
 
         return
@@ -775,10 +956,7 @@ def handle_message(update):
 
             process_username(
                 chat_id,
-                text,
-                api,
-                send_message,
-                main_keyboard
+                text
             )
 
             return
@@ -791,10 +969,7 @@ def handle_message(update):
 
         process_username(
             chat_id,
-            text,
-            api,
-            send_message,
-            main_keyboard
+            text
         )
 
         return
@@ -822,6 +997,7 @@ def process_webhook_update(update):
     if not isinstance(update, dict):
         return
 
+    # Nested update
     nested = update.get("update")
 
     if isinstance(nested, dict):
@@ -830,6 +1006,7 @@ def process_webhook_update(update):
 
         return
 
+    # Nested data
     data = update.get("data")
 
     if isinstance(data, dict):
@@ -838,6 +1015,7 @@ def process_webhook_update(update):
 
         return
 
+    # Updates array
     updates = update.get("updates")
 
     if isinstance(updates, list):
@@ -846,6 +1024,7 @@ def process_webhook_update(update):
 
         return
 
+    # Message types
     message_keys = (
         "new_message",
         "message",
