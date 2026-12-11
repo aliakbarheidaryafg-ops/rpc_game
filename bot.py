@@ -1,10 +1,9 @@
 import time
-
 import config
 
 
 # ==========================================
-# API
+# API CLIENT
 # ==========================================
 
 def api(method, data=None):
@@ -26,7 +25,6 @@ def api(method, data=None):
         raise Exception("Invalid API response")
 
     if result.get("status") != "OK":
-
         raise Exception(
             f"Rubika API Error: {result}"
         )
@@ -35,10 +33,13 @@ def api(method, data=None):
 
 
 # ==========================================
-# MESSAGE DEDUPLICATION
+# MESSAGE EXTRACTION
 # ==========================================
 
 def extract_message(update):
+
+    if not isinstance(update, dict):
+        return None
 
     message = (
         update.get("new_message")
@@ -51,6 +52,10 @@ def extract_message(update):
 
     return message
 
+
+# ==========================================
+# UPDATE IDENTIFICATION
+# ==========================================
 
 def get_update_key(update):
 
@@ -66,11 +71,15 @@ def get_update_key(update):
         or message.get("chat_id")
     )
 
-    if not message_id:
+    if not message_id or not chat_id:
         return None
 
     return f"{chat_id}:{message_id}"
 
+
+# ==========================================
+# DUPLICATE PROTECTION
+# ==========================================
 
 def already_processed(update):
 
@@ -96,7 +105,7 @@ def already_processed(update):
 
 
 # ==========================================
-# KEYBOARDS
+# KEYBOARD BUTTON
 # ==========================================
 
 def make_button(button_id, title):
@@ -107,6 +116,10 @@ def make_button(button_id, title):
         "button_text": title
     }
 
+
+# ==========================================
+# MAIN KEYBOARD
+# ==========================================
 
 def main_keyboard():
 
@@ -151,6 +164,10 @@ def main_keyboard():
         ]
     }
 
+
+# ==========================================
+# ADMIN KEYBOARD
+# ==========================================
 
 def admin_keyboard():
 
@@ -231,7 +248,6 @@ def send_message(
             else:
 
                 data["chat_keypad"] = keyboard
-
                 data["chat_keypad_type"] = "New"
 
         elif keyboard_type == "remove":
@@ -266,27 +282,7 @@ def send_message(
 
 
 # ==========================================
-# GET UPDATES
-# ==========================================
-
-def get_updates(offset_id=None):
-
-    data = {
-        "limit": 10
-    }
-
-    if offset_id:
-
-        data["offset_id"] = str(offset_id)
-
-    return api(
-        "getUpdates",
-        data
-    )
-
-
-# ==========================================
-# ADMIN
+# ADMIN CHECK
 # ==========================================
 
 def is_admin(sender_id):
@@ -300,6 +296,10 @@ def is_admin(sender_id):
     )
 
 
+# ==========================================
+# ADMIN PANEL
+# ==========================================
+
 def admin_panel(chat_id):
 
     send_message(
@@ -312,11 +312,21 @@ def admin_panel(chat_id):
     )
 
 
+# ==========================================
+# ADMIN STATUS
+# ==========================================
+
 def admin_status(chat_id):
 
     status = (
         "فعال ✅"
         if config.bot_running
+        else "غیرفعال ❌"
+    )
+
+    webhook_status = (
+        "فعال ✅"
+        if config.webhook_registered
         else "غیرفعال ❌"
     )
 
@@ -327,9 +337,11 @@ def admin_status(chat_id):
 
         "📊 وضعیت ربات\n\n"
 
-        f"وضعیت Polling: {status}\n"
+        f"وضعیت سرور: {status}\n"
 
-        f"آخرین خطا: {error}\n"
+        f"وضعیت Webhook: {webhook_status}\n\n"
+
+        f"آخرین خطا: {error}\n\n"
 
         f"پیام‌های دریافتی: {config.received_count}\n"
 
@@ -342,6 +354,10 @@ def admin_status(chat_id):
     )
 
 
+# ==========================================
+# ADMIN INFORMATION
+# ==========================================
+
 def admin_info(chat_id):
 
     send_message(
@@ -349,9 +365,9 @@ def admin_info(chat_id):
 
         "👥 اطلاعات مدیریت\n\n"
 
-        "شناسایی مدیر: فعال ✅\n"
+        "شناسایی مدیر: فعال ✅\n\n"
 
-        "سطح دسترسی: مدیر اصلی\n"
+        "سطح دسترسی: مدیر اصلی\n\n"
 
         "دسترسی کاربران عادی: محدود",
 
@@ -400,7 +416,7 @@ def show_user_id(chat_id, sender_id):
 
 
 # ==========================================
-# USERNAME SEARCH
+# USERNAME LOOKUP
 # ==========================================
 
 def get_chat_id(username):
@@ -424,16 +440,17 @@ def get_chat_id(username):
     )
 
 
+# ==========================================
+# REQUEST USERNAME
+# ==========================================
+
 def request_username(chat_id, sender_id):
 
     with config.state_lock:
 
         config.user_states[str(sender_id)] = {
-
             "state": "waiting_username",
-
             "time": time.time()
-
         }
 
     send_message(
@@ -451,6 +468,10 @@ def request_username(chat_id, sender_id):
         main_keyboard()
     )
 
+
+# ==========================================
+# PROCESS USERNAME
+# ==========================================
 
 def process_username(chat_id, username):
 
@@ -528,7 +549,7 @@ def process_username(chat_id, username):
 
             "❌ دریافت شناسه ناموفق بود.\n\n"
 
-            "پاسخ API:\n"
+            "پاسخ API:\n\n"
 
             f"{str(error)[:700]}",
 
@@ -575,12 +596,37 @@ def show_about(chat_id):
 
         "مجموعه ابزارها و سرگرمی‌های روبیکا.\n\n"
 
-        "نسخه: 1.2\n"
+        "نسخه: 2.0\n\n"
+
+        "حالت ارتباطی: Webhook\n\n"
 
         "وضعیت: فعال ✅",
 
         main_keyboard()
     )
+
+
+# ==========================================
+# USER STATE MANAGEMENT
+# ==========================================
+
+def cancel_user_state(sender_id):
+
+    with config.state_lock:
+
+        config.user_states.pop(
+            str(sender_id),
+            None
+        )
+
+
+def get_user_state(sender_id):
+
+    with config.state_lock:
+
+        return config.user_states.get(
+            str(sender_id)
+        )
 
 
 # ==========================================
@@ -624,8 +670,6 @@ def handle_message(update):
 
         return
 
-    config.received_count += 1
-
     user_key = str(sender_id)
 
     admin = is_admin(sender_id)
@@ -637,18 +681,13 @@ def handle_message(update):
         admin
     )
 
-    # ----------------------
+    # ======================================
     # CANCEL
-    # ----------------------
+    # ======================================
 
     if text == "/cancel":
 
-        with config.state_lock:
-
-            config.user_states.pop(
-                user_key,
-                None
-            )
+        cancel_user_state(sender_id)
 
         send_message(
             chat_id,
@@ -660,18 +699,13 @@ def handle_message(update):
 
         return
 
-    # ----------------------
+    # ======================================
     # START
-    # ----------------------
+    # ======================================
 
     if text == "/start":
 
-        with config.state_lock:
-
-            config.user_states.pop(
-                user_key,
-                None
-            )
+        cancel_user_state(sender_id)
 
         if admin:
 
@@ -683,9 +717,9 @@ def handle_message(update):
 
         return
 
-    # ----------------------
+    # ======================================
     # ADMIN PANEL
-    # ----------------------
+    # ======================================
 
     if text == "/admin":
 
@@ -703,26 +737,21 @@ def handle_message(update):
 
         return
 
-    # ----------------------
+    # ======================================
     # HOME
-    # ----------------------
+    # ======================================
 
     if text == "🏠 منوی اصلی":
 
-        with config.state_lock:
-
-            config.user_states.pop(
-                user_key,
-                None
-            )
+        cancel_user_state(sender_id)
 
         start_menu(chat_id)
 
         return
 
-    # ----------------------
+    # ======================================
     # ADMIN STATUS
-    # ----------------------
+    # ======================================
 
     if text == "📊 وضعیت ربات":
 
@@ -739,9 +768,9 @@ def handle_message(update):
 
         return
 
-    # ----------------------
-    # ADMIN INFO
-    # ----------------------
+    # ======================================
+    # ADMIN INFORMATION
+    # ======================================
 
     if text == "👥 وضعیت مدیر":
 
@@ -758,14 +787,16 @@ def handle_message(update):
 
         return
 
-    # ----------------------
+    # ======================================
     # USER ID
-    # ----------------------
+    # ======================================
 
     if text in (
         "/myid",
         "👤 شناسه من"
     ):
+
+        cancel_user_state(sender_id)
 
         show_user_id(
             chat_id,
@@ -774,29 +805,33 @@ def handle_message(update):
 
         return
 
-    # ----------------------
+    # ======================================
     # HELP
-    # ----------------------
+    # ======================================
 
     if text == "📚 راهنما":
+
+        cancel_user_state(sender_id)
 
         show_help(chat_id)
 
         return
 
-    # ----------------------
+    # ======================================
     # ABOUT
-    # ----------------------
+    # ======================================
 
     if text == "ℹ️ درباره ربات":
+
+        cancel_user_state(sender_id)
 
         show_about(chat_id)
 
         return
 
-    # ----------------------
+    # ======================================
     # GET ID
-    # ----------------------
+    # ======================================
 
     if text == "🔎 دریافت شناسه":
 
@@ -807,15 +842,11 @@ def handle_message(update):
 
         return
 
-    # ----------------------
+    # ======================================
     # USER STATE
-    # ----------------------
+    # ======================================
 
-    with config.state_lock:
-
-        state_data = config.user_states.get(
-            user_key
-        )
+    state_data = get_user_state(sender_id)
 
     if state_data:
 
@@ -825,12 +856,7 @@ def handle_message(update):
 
             if time.time() - state_time > config.USER_STATE_TIMEOUT:
 
-                with config.state_lock:
-
-                    config.user_states.pop(
-                        user_key,
-                        None
-                    )
+                cancel_user_state(sender_id)
 
                 send_message(
                     chat_id,
@@ -843,12 +869,7 @@ def handle_message(update):
 
                 return
 
-            with config.state_lock:
-
-                config.user_states.pop(
-                    user_key,
-                    None
-                )
+            cancel_user_state(sender_id)
 
             process_username(
                 chat_id,
@@ -857,9 +878,9 @@ def handle_message(update):
 
             return
 
-    # ----------------------
+    # ======================================
     # DIRECT USERNAME
-    # ----------------------
+    # ======================================
 
     if text.startswith("@"):
 
@@ -870,9 +891,9 @@ def handle_message(update):
 
         return
 
-    # ----------------------
+    # ======================================
     # UNKNOWN MESSAGE
-    # ----------------------
+    # ======================================
 
     send_message(
         chat_id,
@@ -885,101 +906,98 @@ def handle_message(update):
 
 
 # ==========================================
-# POLLING
+# WEBHOOK UPDATE NORMALIZER
 # ==========================================
 
-def polling():
+def process_webhook_update(update):
 
-    if not config.poll_lock.acquire(
-        blocking=False
-    ):
+    if not isinstance(update, dict):
+        return
 
-        print("Polling already running")
+    # ساختار تو در تو
+    nested = update.get("update")
+
+    if isinstance(nested, dict):
+
+        process_webhook_update(nested)
 
         return
 
-    print("FunBox Polling Started")
+    # ساختار data
+    data = update.get("data")
 
-    config.bot_running = True
+    if isinstance(data, dict):
 
-    offset_id = config.current_offset
+        if (
+            "new_message" in data
+            or "message" in data
+        ):
 
-    try:
+            process_webhook_update(data)
 
-        while not config.stop_event.is_set():
+            return
+
+        if isinstance(data.get("updates"), list):
+
+            process_webhook_payload(
+                data["updates"]
+            )
+
+            return
+
+    # ساختار مستقیم پیام
+    if (
+        "new_message" in update
+        or "message" in update
+    ):
+
+        handle_message(update)
+
+        return
+
+    print(
+        "Unknown Webhook Update:",
+        str(update)[:500]
+    )
+
+
+# ==========================================
+# WEBHOOK PAYLOAD
+# ==========================================
+
+def process_webhook_payload(payload):
+
+    if isinstance(payload, list):
+
+        for update in payload:
 
             try:
 
-                result = get_updates(offset_id)
-
-                if not isinstance(result, dict):
-
-                    raise Exception(
-                        "Invalid updates response"
-                    )
-
-                updates = result.get(
-                    "updates",
-                    []
-                )
-
-                if not isinstance(updates, list):
-
-                    raise Exception(
-                        "Invalid updates list"
-                    )
-
-                for update in updates:
-
-                    if config.stop_event.is_set():
-                        break
-
-                    try:
-
-                        handle_message(update)
-
-                    except Exception as error:
-
-                        config.last_error = str(error)
-
-                        print(
-                            "Message Handler Error:",
-                            error
-                        )
-
-                next_offset = result.get(
-                    "next_offset_id"
-                )
-
-                if next_offset:
-
-                    offset_id = str(next_offset)
-
-                    config.current_offset = offset_id
-
-                config.last_success = time.time()
-
-                if not updates:
-
-                    config.stop_event.wait(2)
+                process_webhook_update(update)
 
             except Exception as error:
 
                 config.last_error = str(error)
 
                 print(
-                    "Polling Error:",
+                    "Webhook Handler Error:",
                     error
                 )
 
-                config.stop_event.wait(
-                    config.POLLING_DELAY
-                )
+        return
 
-    finally:
+    if isinstance(payload, dict):
 
-        config.bot_running = False
+        updates = payload.get("updates")
 
-        config.poll_lock.release()
+        if isinstance(updates, list):
 
-        print("FunBox Polling Stopped")
+            process_webhook_payload(updates)
+
+            return
+
+        process_webhook_update(payload)
+
+        return
+
+    print("Invalid Webhook Payload")
